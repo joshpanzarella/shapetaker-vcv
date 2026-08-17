@@ -494,7 +494,7 @@ public:
                 case PHOSPHOR: return nvgRGBAf(0.0f, 1.0f, 0.27f, alpha);     // Vibrant green
                 case LUNAR:    return nvgRGBAf(0.0f, 0.90f, 1.0f, alpha);     // Bright cyan (easier to see)
                 case SOLAR:    return nvgRGBAf(1.0f, 0.93f, 0.27f, alpha);    // Bright yellow
-                case AMBER:    return nvgRGBAf(1.0f, 0.69f, 0.0f, alpha);     // Classic amber
+                case AMBER:    return nvgRGBAf(1.0f, 0.42f, 0.04f, alpha);    // Amber, pulled red
                 default:       return nvgRGBAf(0.0f, 1.0f, 0.27f, alpha);
             }
         }
@@ -507,7 +507,7 @@ public:
                 case PHOSPHOR: return nvgRGBA(0, 150, 130, 55);    // Teal glow
                 case LUNAR:    return nvgRGBA(0, 160, 200, 55);    // Cyan glow (more green, less blue)
                 case SOLAR:    return nvgRGBA(180, 160, 40, 55);   // Warm yellow glow
-                case AMBER:    return nvgRGBA(160, 90, 30, 55);    // Amber glow
+                case AMBER:    return nvgRGBA(165, 56, 22, 55);    // Amber glow, red
                 default:       return nvgRGBA(0, 150, 130, 55);
             }
         }
@@ -520,7 +520,7 @@ public:
                 case PHOSPHOR: return nvgRGBA(0, 40, 40, 0);      // Dark teal fade
                 case LUNAR:    return nvgRGBA(0, 45, 55, 0);      // Dark cyan fade
                 case SOLAR:    return nvgRGBA(50, 45, 10, 0);     // Dark yellow fade
-                case AMBER:    return nvgRGBA(60, 25, 5, 0);      // Dark amber fade
+                case AMBER:    return nvgRGBA(58, 16, 6, 0);      // Dark amber fade
                 default:       return nvgRGBA(0, 40, 40, 0);
             }
         }
@@ -533,7 +533,7 @@ public:
                 case PHOSPHOR: return nvgRGBA(0, 180, 120, 8);    // Green phosphor
                 case LUNAR:    return nvgRGBA(0, 200, 240, 10);   // Bright cyan phosphor
                 case SOLAR:    return nvgRGBA(220, 200, 80, 10);  // Yellow phosphor
-                case AMBER:    return nvgRGBA(220, 120, 50, 10);  // Amber phosphor
+                case AMBER:    return nvgRGBA(225, 78, 40, 10);   // Amber phosphor, red
                 default:       return nvgRGBA(0, 180, 120, 8);
             }
         }
@@ -546,7 +546,7 @@ public:
                 case PHOSPHOR: return nvgRGBA(0, 60, 40, 0);      // Dark green fade
                 case LUNAR:    return nvgRGBA(30, 60, 80, 0);     // Dark cyan fade
                 case SOLAR:    return nvgRGBA(70, 60, 20, 0);     // Dark yellow fade
-                case AMBER:    return nvgRGBA(70, 30, 8, 0);      // Dark amber fade
+                case AMBER:    return nvgRGBA(68, 19, 8, 0);      // Dark amber fade
                 default:       return nvgRGBA(0, 60, 40, 0);
             }
         }
@@ -559,7 +559,7 @@ public:
                 case PHOSPHOR: r = 0.15f; g = 0.80f; b = 0.25f; break;  // Dim green
                 case LUNAR:    r = 0.00f; g = 0.65f; b = 0.75f; break;  // Dim cyan (more visible)
                 case SOLAR:    r = 0.75f; g = 0.70f; b = 0.15f; break;  // Dim yellow
-                case AMBER:    r = 0.55f; g = 0.28f; b = 0.10f; break;  // Dim amber
+                case AMBER:    r = 0.56f; g = 0.17f; b = 0.09f; break;  // Dim amber, red
                 default:       r = 0.15f; g = 0.80f; b = 0.25f; break;
             }
         }
@@ -572,7 +572,7 @@ public:
                 case PHOSPHOR: r = 0.30f; g = 0.85f; b = 0.40f; break;  // Bright green
                 case LUNAR:    r = 0.00f; g = 0.90f; b = 1.00f; break;  // Bright cyan (vibrant)
                 case SOLAR:    r = 1.00f; g = 0.93f; b = 0.27f; break;  // Bright yellow
-                case AMBER:    r = 0.85f; g = 0.48f; b = 0.15f; break;  // Bright amber
+                case AMBER:    r = 0.88f; g = 0.30f; b = 0.13f; break;  // Bright amber, red
                 default:       r = 0.30f; g = 0.85f; b = 0.40f; break;
             }
         }
@@ -598,7 +598,7 @@ public:
                 case PHOSPHOR: return nvgRGBA(0, 200, 60, alpha);     // Green grid
                 case LUNAR:    return nvgRGBA(80, 180, 255, alpha);   // Cyan grid
                 case SOLAR:    return nvgRGBA(220, 200, 60, alpha);   // Yellow grid
-                case AMBER:    return nvgRGBA(200, 120, 0, alpha);    // Amber grid
+                case AMBER:    return nvgRGBA(200, 74, 8, alpha);     // Amber grid, red
                 default:       return nvgRGBA(0, 200, 60, alpha);
             }
         }
@@ -621,7 +621,7 @@ public:
                     outer = nvgRGB(12, 11, 6);
                     break;
                 case AMBER:
-                    inner = nvgRGB(28, 20, 14);  // Amber-tinted dark
+                    inner = nvgRGB(30, 16, 13);  // Amber-tinted dark, red
                     outer = nvgRGB(12, 9, 6);
                     break;
                 default:
@@ -639,7 +639,7 @@ public:
                 case PHOSPHOR: return nvgRGB(0, 255, 80);      // Bright green
                 case LUNAR:    return nvgRGB(100, 200, 255);   // Bright cyan
                 case SOLAR:    return nvgRGB(255, 230, 80);    // Bright yellow
-                case AMBER:    return nvgRGB(255, 160, 0);     // Bright amber
+                case AMBER:    return nvgRGB(255, 98, 12);     // Bright amber, red
                 default:       return nvgRGB(0, 255, 80);
             }
         }

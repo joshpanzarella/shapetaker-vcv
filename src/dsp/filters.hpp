@@ -64,8 +64,11 @@ protected:
     float a0 = 1.f, a1 = 0.f, a2 = 0.f;
     float b1 = 0.f, b2 = 0.f;
     
-    // Cache for coefficient optimization
-    float lastFreq = -1.f, lastQ = -1.f;
+    // Cache for coefficient optimization. sampleRate belongs in the key: the
+    // coefficients are derived from freq/sampleRate, so leaving it out left a
+    // filter holding stale coefficients after an engine rate change, silently
+    // moving its corner frequency.
+    float lastFreq = -1.f, lastQ = -1.f, lastSampleRate = -1.f;
     Type lastType = LOWPASS;
 
 public:
@@ -94,15 +97,17 @@ public:
     void setParameters(Type type, float freq, float Q, float sampleRate) {
         // Only recalculate if parameters changed significantly
         const float epsilon = 1e-6f;
-        if (type == lastType && 
-            std::abs(freq - lastFreq) < epsilon && 
-            std::abs(Q - lastQ) < epsilon) {
+        if (type == lastType &&
+            std::abs(freq - lastFreq) < epsilon &&
+            std::abs(Q - lastQ) < epsilon &&
+            std::abs(sampleRate - lastSampleRate) < epsilon) {
             return;
         }
-        
+
         lastType = type;
         lastFreq = freq;
         lastQ = Q;
+        lastSampleRate = sampleRate;
         
         freq = clamp(freq, 1.f, sampleRate * 0.49f);
         Q = clamp(Q, 0.1f, 30.f);
