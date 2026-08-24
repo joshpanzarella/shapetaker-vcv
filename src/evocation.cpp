@@ -1,6 +1,8 @@
 #include "plugin.hpp"
 #include "dsp/envelopes.hpp"
 #include "evocation_expander.hpp"
+#include "evocation/gesture.hpp"
+#include "evocation/playback.hpp"
 #include <vector>
 #include <algorithm>
 #include <cmath>
@@ -174,11 +176,10 @@ struct Evocation : Module {
         LIGHTS_LEN
     };
 
-    struct EnvelopePoint {
-        float x;        // normalized position 0-1
-        float y;        // normalized amplitude 0-1
-        float time;     // normalized time 0-1
-    };
+    // The gesture geometry lives in src/evocation/gesture.hpp, which avoids
+    // rack.hpp so it can be exercised without an engine: `make test-evocation`.
+    using EnvelopePoint = shapetaker::evocation::Point;
+    using PointList = shapetaker::evocation::PointList;
 
     enum class EditableParam : int {
         Speed = 0,
@@ -316,6 +317,11 @@ struct Evocation : Module {
     std::atomic<float> loopEndPoints[NUM_ENVELOPES];
     std::atomic<int> clockFitModes[NUM_ENVELOPES];
 
+    // Manual and external triggers historically restarted every Gesture lane.
+    // Keep that as the patch-compatible default, with an option to protect
+    // loops that are already traversing their contour.
+    std::atomic<bool> restartActiveGestureLoops{true};
+
     // Playback state for each output, one voice per poly channel
     struct PlaybackState {
         bool active[MAX_POLY_CHANNELS] = {false};
@@ -345,7 +351,6 @@ struct Evocation : Module {
     };
 
     PlaybackState playback[NUM_ENVELOPES]; // Four independent polyphonic envelope players
-    bool adsrSurfaceGate = false;
     bool previousGateHigh[MAX_POLY_CHANNELS] = {false}; // Track gate state per voice
     bool adsrGateHeld[MAX_POLY_CHANNELS] = {false};      // Sustain hold per voice
 
@@ -569,6 +574,14 @@ struct Evocation : Module {
 
     bool isLoopEnabled(int outputIndex) const {
         return getLoopMode(outputIndex) != static_cast<int>(LoopMode::OFF);
+    }
+
+    bool getRestartActiveGestureLoops() const {
+        return restartActiveGestureLoops.load(std::memory_order_relaxed);
+    }
+
+    void setRestartActiveGestureLoops(bool restart) {
+        restartActiveGestureLoops.store(restart, std::memory_order_relaxed);
     }
 
     void setLoopMode(int outputIndex, int loopMode, bool announce = false) {
@@ -871,6 +884,7 @@ struct Evocation : Module {
         message->duration = std::max(recordedDuration, 1e-3f);
         message->hasGesture = mode == EnvelopeMode::GESTURE
             && bufferHasData && envelopeTableValid ? 1u : 0u;
+        message->parentInAdsrMode = mode == EnvelopeMode::ADSR ? 1u : 0u;
 
         int playbackChannels = mode == EnvelopeMode::GESTURE
             ? clamp(outputs[ENV_1_OUTPUT].getChannels(), 1, MAX_POLY_CHANNELS) : 1;
@@ -1080,37 +1094,7 @@ struct Evocation : Module {
     }
 
     float interpolatePointList(float phase, const std::vector<EnvelopePoint>& points) const {
-        if (points.empty()) return 0.0f;
-        if (points.size() == 1) return points[0].y;
-
-        phase = clamp(phase, 0.0f, 1.0f);
-        if (phase <= points[0].time) {
-            return points[0].y;
-        }
-
-        for (size_t i = 0; i < points.size() - 1; i++) {
-            if (phase >= points[i].time && phase <= points[i + 1].time) {
-                float timeSpan = points[i + 1].time - points[i].time;
-                if (timeSpan <= 1e-6f) {
-                    return points[i + 1].y;
-                }
-
-                float t = clamp((phase - points[i].time) / timeSpan, 0.0f, 1.0f);
-                float y0 = points[(i > 0) ? i - 1 : i].y;
-                float y1 = points[i].y;
-                float y2 = points[i + 1].y;
-                float y3 = points[(i + 2 < points.size()) ? i + 2 : i + 1].y;
-                float t2 = t * t;
-                float t3 = t2 * t;
-                float value = 0.5f * ((2.f * y1) +
-                    (-y0 + y2) * t +
-                    (2.f * y0 - 5.f * y1 + 4.f * y2 - y3) * t2 +
-                    (-y0 + 3.f * y1 - 3.f * y2 + y3) * t3);
-                return clamp(value, 0.0f, 1.0f);
-            }
-        }
-
-        return points.back().y;
+        return shapetaker::evocation::interpolate(phase, points);
     }
 
     void rebuildEnvelopeTable() {
@@ -1118,27 +1102,8 @@ struct Evocation : Module {
             invalidateEnvelopeTable();
             return;
         }
-
-        if (envelope.size() == 1) {
-            float value = clamp(envelope[0].y, 0.0f, 1.0f);
-            for (int i = 0; i < ENVELOPE_TABLE_SIZE; ++i) {
-                envelopeTable[i] = value;
-            }
-            envelopePeakValue = value;
-            envelopeTableValid = true;
-            return;
-        }
-
-        envelopePeakValue = 0.f;
-        for (int i = 0; i < ENVELOPE_TABLE_SIZE; ++i) {
-            float phase = (float)i / (float)(ENVELOPE_TABLE_SIZE - 1);
-            envelopeTable[i] = interpolatePointList(phase, envelope);
-            envelopePeakValue = std::max(envelopePeakValue, envelopeTable[i]);
-        }
-        envelopeTable[0] = clamp(envelope.front().y, 0.0f, 1.0f);
-        envelopeTable[ENVELOPE_TABLE_SIZE - 1] = clamp(envelope.back().y, 0.0f, 1.0f);
-        envelopePeakValue = std::max(envelopePeakValue,
-            std::max(envelopeTable[0], envelopeTable[ENVELOPE_TABLE_SIZE - 1]));
+        envelopePeakValue = shapetaker::evocation::buildTable(
+            envelope, envelopeTable, ENVELOPE_TABLE_SIZE);
         envelopeTableValid = true;
     }
 
@@ -1501,7 +1466,7 @@ struct Evocation : Module {
             if (triggerButtonPressed && gestureAvailable) {
                 int manualChannels = std::max(1, std::max(detectedTriggerChannels, detectedGateChannels));
                 for (int c = 0; c < manualChannels; ++c) {
-                    triggerEnvelope(c, true);
+                    triggerEnvelope(c, true, getRestartActiveGestureLoops());
                 }
             }
 
@@ -1511,7 +1476,7 @@ struct Evocation : Module {
                 for (int c = 0; c < detectedTriggerChannels; c++) {
                     if (triggerInputTriggers[c].process(inputs[TRIGGER_INPUT].getPolyVoltage(c))) {
                         bool forceRestart = (mode == EnvelopeMode::GESTURE);
-                        triggerEnvelope(c, forceRestart);
+                        triggerEnvelope(c, forceRestart, getRestartActiveGestureLoops());
                     }
                 }
 
@@ -1733,157 +1698,41 @@ struct Evocation : Module {
     }
 
     void normalizeEnvelopeTiming(std::vector<EnvelopePoint>& points) {
-        if (points.size() < 2) return;
-
-        // Remove consecutive duplicate Y values to eliminate "flat" sections
-        // Keep first and last points always
-        std::vector<EnvelopePoint> filtered;
-        filtered.reserve(points.size());
-        filtered.push_back(points[0]);
-
-        const float minYDelta = 0.002f; // 0.2% threshold for finer gesture detail
-        for (size_t i = 1; i < points.size() - 1; i++) {
-            float prevY = filtered.back().y;
-            float currY = points[i].y;
-            float nextY = points[i + 1].y;
-
-            // Keep point if Y value is changing (not flat)
-            if (std::abs(currY - prevY) > minYDelta || std::abs(nextY - currY) > minYDelta) {
-                filtered.push_back(points[i]);
-            }
-        }
-        filtered.push_back(points.back());
-        points = filtered;
-
-        if (points.size() < 2) return;
-
-        float startTime = points.front().time;
-        float endTime = points.back().time;
-        float rawRange = endTime - startTime;
-        if (rawRange <= 1e-5f) {
-            float denom = std::max((float)points.size() - 1.0f, 1.0f);
-            for (size_t i = 0; i < points.size(); ++i) {
-                float normalized = clamp((float)i / denom, 0.f, 1.f);
-                points[i].time = normalized;
-                points[i].x = normalized;
-                points[i].y = clamp(points[i].y, 0.f, 1.f);
-            }
-        } else {
-            float lastValue = 0.f;
-            for (size_t i = 0; i < points.size(); i++) {
-                float normalized = (points[i].time - startTime) / rawRange;
-                normalized = clamp(normalized, 0.f, 1.f);
-                if (i > 0) {
-                    normalized = fmaxf(normalized, lastValue);
-                }
-                points[i].time = normalized;
-                points[i].x = normalized;
-                points[i].y = clamp(points[i].y, 0.f, 1.f);
-                lastValue = normalized;
-            }
-        }
-
-        points.front().time = 0.0f;
-        points.front().x = 0.0f;
-        points.back().time = 1.0f;
-        points.back().x = 1.0f;
+        shapetaker::evocation::normalizeTiming(points);
     }
 
     bool trimGestureLeadingSilence() {
-        if (mode != EnvelopeMode::GESTURE) {
+        if (mode != EnvelopeMode::GESTURE)
             return false;
-        }
-        if (!bufferHasData || envelope.size() < 2) {
+        if (!bufferHasData || envelope.size() < 2)
             return false;
-        }
 
         // The gesture is stored normalized to the touch strip's 0-10 V range.
-        // Treat a sustained region below 1 V as a trimmable lead, but require
-        // both a meaningful lead duration and a short activity confirmation.
-        // The lower hold threshold adds hysteresis so one noisy sample near
-        // 1 V cannot repeatedly start and cancel the confirmation window.
-        const float activityThreshold = TRIM_LEAD_ACTIVITY_VOLTAGE / VOLTAGE_RANGE;
-        const float holdThreshold = TRIM_LEAD_HOLD_VOLTAGE / VOLTAGE_RANGE;
+        // Two thresholds, not one: the higher starts a candidate onset and the
+        // lower cancels it, so a noisy sample near 1 V cannot repeatedly start
+        // and cancel the confirmation window.
         const float duration = std::max(recordedDuration, 1e-3f);
-        int candidateStart = -1;
-        int confirmedStart = -1;
-        for (int sample = 0; sample < ENVELOPE_TABLE_SIZE; ++sample) {
-            float value = envelopeTableValid
-                ? envelopeTable[sample]
-                : interpolatePointList(
-                    static_cast<float>(sample) / static_cast<float>(ENVELOPE_TABLE_SIZE - 1),
-                    envelope);
-
-            if (candidateStart < 0) {
-                if (value >= activityThreshold)
-                    candidateStart = sample;
-                continue;
-            }
-
-            if (value < holdThreshold) {
-                candidateStart = -1;
-                continue;
-            }
-
-            float confirmedTime = static_cast<float>(sample - candidateStart)
-                / static_cast<float>(ENVELOPE_TABLE_SIZE - 1) * duration;
-            if (confirmedTime >= TRIM_LEAD_CONFIRM_DURATION) {
-                confirmedStart = candidateStart;
-                break;
-            }
-        }
-
-        if (confirmedStart < 0) {
+        const float* table = envelopeTableValid ? envelopeTable : nullptr;
+        float firstTime = shapetaker::evocation::findLeadStartTime(
+            envelope, table, ENVELOPE_TABLE_SIZE, duration,
+            TRIM_LEAD_ACTIVITY_VOLTAGE / VOLTAGE_RANGE,
+            TRIM_LEAD_HOLD_VOLTAGE / VOLTAGE_RANGE,
+            TRIM_LEAD_CONFIRM_DURATION);
+        if (firstTime < 0.f)
             return false;
-        }
 
-        float firstTime = static_cast<float>(confirmedStart)
-            / static_cast<float>(ENVELOPE_TABLE_SIZE - 1);
-        float leadDuration = firstTime * duration;
         // A completed lead trim intentionally leaves its first active point at
-        // MIN_POSITIVE_VALUE after a 0 V guard point. The minimum real-time
-        // lead requirement prevents that guard interval (or a deliberate
-        // immediate low-level onset) from being trimmed again.
-        if (leadDuration < TRIM_LEAD_MIN_DURATION || firstTime >= 1.f) {
+        // MIN_POSITIVE_VALUE after a 0 V guard point. This minimum real-time
+        // lead is what stops that guard interval (or a deliberate immediate
+        // low-level onset) from being trimmed again on the next press.
+        if (firstTime * duration < TRIM_LEAD_MIN_DURATION)
             return false;
-        }
 
-        float remaining = 1.0f - firstTime;
-        if (remaining <= 1e-5f) {
+        float remaining = shapetaker::evocation::trimLead(envelope, firstTime, MIN_POSITIVE_VALUE);
+        if (remaining <= 0.f)
             return false;
-        }
 
-        std::vector<EnvelopePoint> trimmed;
-        trimmed.reserve(envelope.size() + 2);
-        trimmed.push_back({0.0f, 0.0f, 0.0f});
-
-        // Preserve the precise threshold crossing even when the recorded
-        // point vector is sparse around it.
-        float firstValue = interpolatePointList(firstTime, envelope);
-        trimmed.push_back({MIN_POSITIVE_VALUE, firstValue, MIN_POSITIVE_VALUE});
-
-        for (size_t i = 0; i < envelope.size(); ++i) {
-            if (envelope[i].time <= firstTime)
-                continue;
-            EnvelopePoint point = envelope[i];
-            float shifted = (point.time - firstTime) / remaining;
-            shifted = clamp(shifted, 0.0f, 1.0f);
-            if (shifted <= MIN_POSITIVE_VALUE)
-                continue;
-            point.time = shifted;
-            point.x = shifted;
-            point.y = clamp(point.y, 0.0f, 1.0f);
-            trimmed.push_back(point);
-        }
-
-        if (trimmed.size() < 3) {
-            return false;
-        }
-
-        envelope = std::move(trimmed);
-        normalizeEnvelopeTiming(envelope);
         rebuildEnvelopeTable();
-
         recordedDuration = std::max(recordedDuration * remaining, 1e-3f);
         gestureEnvelopeBackup = envelope;
         gestureDurationBackup = recordedDuration;
@@ -1896,60 +1745,20 @@ struct Evocation : Module {
     }
 
     bool trimGestureTrailingSilence(float threshold = VALUE_EPSILON) {
-        if (mode != EnvelopeMode::GESTURE) {
+        if (mode != EnvelopeMode::GESTURE)
             return false;
-        }
-        if (!bufferHasData || envelope.size() < 2) {
+        if (!bufferHasData || envelope.size() < 2)
             return false;
-        }
 
-        ssize_t lastIdx = (ssize_t)envelope.size() - 1;
-        while (lastIdx >= 0 && envelope[(size_t)lastIdx].y <= threshold) {
-            --lastIdx;
-        }
-
-        if (lastIdx < 1) {
+        // trimTail() refuses when the gesture already ends on its 0 V guard
+        // point, which is what makes a second press report "no trim" instead
+        // of shaving the guard off and claiming success.
+        float kept = shapetaker::evocation::trimTail(envelope, threshold, MIN_POSITIVE_VALUE);
+        if (kept <= 0.f)
             return false;
-        }
 
-        float lastTime = clamp(envelope[(size_t)lastIdx].time,
-            MIN_POSITIVE_VALUE, 1.0f);
-        // A completed tail trim leaves the final active point at 1.0 followed
-        // by its 0 V guard point. Require a meaningful interval before 1.0 so
-        // repeating the trim reports "NO TRIM" instead of a false success.
-        if (!(lastTime > 0.f && lastTime < 1.0f - MIN_POSITIVE_VALUE)) {
-            return false;
-        }
-
-        std::vector<EnvelopePoint> trimmed;
-        trimmed.reserve((size_t)lastIdx + 2);
-
-        for (size_t i = 0; i <= (size_t)lastIdx; ++i) {
-            EnvelopePoint point = envelope[i];
-            float scaled = lastTime <= 1e-6f ? 0.f : point.time / lastTime;
-            scaled = clamp(scaled, 0.0f, 1.0f);
-            if (i == (size_t)lastIdx) {
-                scaled = 1.0f;
-            }
-            point.time = scaled;
-            point.x = scaled;
-            point.y = clamp(point.y, 0.0f, 1.0f);
-            trimmed.push_back(point);
-        }
-
-        if (!trimmed.empty()) {
-            if (trimmed.back().y > threshold) {
-                trimmed.push_back({1.0f, 0.0f, 1.0f});
-            } else {
-                trimmed.back().y = 0.0f;
-            }
-        }
-
-        envelope = std::move(trimmed);
-        normalizeEnvelopeTiming(envelope);
         rebuildEnvelopeTable();
-
-        recordedDuration = std::max(recordedDuration * lastTime, 1e-3f);
+        recordedDuration = std::max(recordedDuration * kept, 1e-3f);
         gestureEnvelopeBackup = envelope;
         gestureDurationBackup = recordedDuration;
         gestureBufferHasDataBackup = bufferHasData;
@@ -1959,25 +1768,7 @@ struct Evocation : Module {
         updateLastTouched("", "TAIL TRIMMED");
         return true;
     }
-    
-    void clearBuffer() {
-        envelope.clear();
-        recordingBuffer.clear();
-        bufferHasData = false;
-        isRecording = false;
-        recordingPending.store(false, std::memory_order_release);
-        invalidateEnvelopeTable();
-        gestureRevisionIsNewTake = false;
-        ++gestureRevision;
-        stopAllPlayback();
-        firstSampleTime = -1.0f;
-        recordedDuration = 2.0f;
 
-        // Clear light pulses from the touch strip widget
-        if (touchStripWidget) {
-            touchStripWidget->resetForNewRecording();
-        }
-    }
     
     void resetADSREngine() {
         for (int voice = 0; voice < MAX_POLY_CHANNELS; ++voice) {
@@ -1996,34 +1787,7 @@ struct Evocation : Module {
     }
 
     void sanitizeEnvelopePoints(std::vector<EnvelopePoint>& points) {
-        if (points.empty()) {
-            return;
-        }
-
-        std::vector<EnvelopePoint> sanitized;
-        sanitized.reserve(points.size());
-
-        float lastTime = 0.f;
-        bool hasLast = false;
-        for (const EnvelopePoint& rawPoint : points) {
-            if (!std::isfinite(rawPoint.time) || !std::isfinite(rawPoint.y)) {
-                continue;
-            }
-
-            EnvelopePoint point;
-            point.time = clamp(rawPoint.time, 0.f, 1.f);
-            if (hasLast) {
-                point.time = std::max(point.time, lastTime);
-            }
-            point.x = point.time;
-            point.y = clamp(rawPoint.y, 0.f, 1.f);
-
-            sanitized.push_back(point);
-            lastTime = point.time;
-            hasLast = true;
-        }
-
-        points = std::move(sanitized);
+        shapetaker::evocation::sanitize(points);
     }
 
     static json_t* envelopePointsToJson(const std::vector<EnvelopePoint>& points) {
@@ -2053,38 +1817,6 @@ struct Evocation : Module {
     }
 
 
-    void triggerAllEnvelopes() {
-        if (!(bufferHasData || hasRecollectGesture())) return;
-
-        if (mode == EnvelopeMode::ADSR) {
-            for (int voice = 0; voice < MAX_POLY_CHANNELS; ++voice) {
-                adsrTriggerPulses[voice].trigger(ADSR_TRIGGER_PULSE_TIME);
-                adsrGateSignals[voice] = false;
-                adsrTriggerOneShot[voice] = true;
-                adsrRetriggerRequests[voice] = true;
-                adsrGateHeld[voice] = false;
-            }
-            return;
-        }
-
-        for (int i = 0; i < NUM_ENVELOPES; i++) {
-            for (int c = 0; c < MAX_POLY_CHANNELS; c++) {
-                playback[i].resetVoice(c);
-                playback[i].active[c] = true;
-                if (isLoopEnabled(i)) {
-                    int loopMode = getLoopMode(i);
-                    bool reverse = loopMode == static_cast<int>(LoopMode::REVERSE);
-                    playback[i].phase[c] = reverse ? getLoopEndPoint(i) : getLoopStartPoint(i);
-                    playback[i].loopDirection[c] = reverse ? -1.f : 1.f;
-                }
-                if (i == 0) {
-                    adsrGateHeld[c] = false;
-                    previousGateHigh[c] = false;
-                }
-            }
-        }
-    }
-
     int allocateTriggerVoice(int inputChannel, int totalChannels) {
         // Mono input always retriggers voice 0 (matches Fundamental module behavior).
         // Cycling was removed because it accumulated voices 0-N-1 simultaneously,
@@ -2095,7 +1827,8 @@ struct Evocation : Module {
         return clamp(inputChannel, 0, MAX_POLY_CHANNELS - 1);
     }
 
-    void triggerEnvelope(int channel, bool forceRestart = false) {
+    void triggerEnvelope(int channel, bool forceRestart = false,
+                         bool restartActiveLoops = true) {
         if (!(bufferHasData || hasRecollectGesture())
             || channel < 0 || channel >= MAX_POLY_CHANNELS) return;
 
@@ -2122,6 +1855,15 @@ struct Evocation : Module {
         }
 
         for (int i = 0; i < NUM_ENVELOPES; i++) {
+            bool laneWasActive = playback[i].active[channel]
+                || playback[i].releaseActive[channel];
+            bool restartLane = shapetaker::evocation::shouldRestartGestureLane(
+                restartActiveLoops, isLoopEnabled(i),
+                playback[i].active[channel], playback[i].releaseActive[channel]);
+            if (!restartLane) {
+                continue;
+            }
+
             float laneStartPhase = startPhase;
             if (isLoopEnabled(i)) {
                 float loopStart = getLoopStartPoint(i);
@@ -2141,7 +1883,12 @@ struct Evocation : Module {
             playback[i].releaseActive[channel] = false;
             playback[i].releaseValue[channel] = 0.0f;
             playback[i].releaseTau[channel] = 0.0f;
-            playback[i].retriggerGlideTime[channel] = wasActive ? GESTURE_RETRIGGER_GLIDE_TIME : 0.0f;
+            // Preserve the old all-lanes glide behavior in Restart mode. In
+            // Keep-running mode, a newly launched idle lane should not inherit
+            // a glide merely because a different loop lane stayed active.
+            bool useRetriggerGlide = restartActiveLoops ? wasActive : laneWasActive;
+            playback[i].retriggerGlideTime[channel] = useRetriggerGlide
+                ? GESTURE_RETRIGGER_GLIDE_TIME : 0.0f;
         }
     }
 
@@ -2162,25 +1909,7 @@ struct Evocation : Module {
             }
             return bestPhase;
         }
-        if (envelope.empty()) return 0.0f;
-
-        // Search for the earliest point in the envelope close to target voltage
-        float bestPhase = 0.0f;
-        float bestDiff = std::abs(envelope[0].y - targetVoltage);
-
-        for (size_t i = 0; i < envelope.size(); i++) {
-            float diff = std::abs(envelope[i].y - targetVoltage);
-            if (diff < bestDiff) {
-                bestDiff = diff;
-                bestPhase = envelope[i].time;
-            }
-            // Stop searching after we pass the target (prefer early phases)
-            if (envelope[i].y < targetVoltage && i > 0) {
-                break;
-            }
-        }
-
-        return bestPhase;
+        return shapetaker::evocation::findPhaseForValue(envelope, targetVoltage);
     }
 
     void stopEnvelope(int channel) {
@@ -2324,13 +2053,10 @@ struct Evocation : Module {
                 voiceLimit = voice + 1;
             }
         }
-        if (adsrSurfaceGate) {
-            voiceLimit = std::max(voiceLimit, 1);
-        }
 
         for (int voice = 0; voice < voiceLimit; ++voice) {
             bool pulseHigh = adsrTriggerPulses[voice].process(sampleTime);
-            bool gateSignal = adsrGateSignals[voice] || adsrTriggerOneShot[voice] || pulseHigh || adsrSurfaceGate;
+            bool gateSignal = adsrGateSignals[voice] || adsrTriggerOneShot[voice] || pulseHigh;
 
             shapetaker::dsp::EnvelopeGenerator& env = adsrVoices[voice].env;
             if (adsrRetriggerRequests[voice]) {
@@ -3066,7 +2792,6 @@ struct Evocation : Module {
         if (isRecording) {
             stopRecording();
         }
-        adsrSurfaceGate = false;
         mode = EnvelopeMode::GESTURE;
         for (int c = 0; c < MAX_POLY_CHANNELS; c++) {
             adsrGateHeld[c] = false;
@@ -3097,7 +2822,6 @@ struct Evocation : Module {
         gestureEnvelopeBackup = envelope;
         gestureDurationBackup = recordedDuration;
         gestureBufferHasDataBackup = bufferHasData;
-        adsrSurfaceGate = false;
         mode = EnvelopeMode::ADSR;
         adsrCoefsDirty = true;
         markAllContoursDirty();
@@ -3108,21 +2832,6 @@ struct Evocation : Module {
         generateADSREnvelope();
         onEnvelopeSelectionChanged(false);
         stopAllPlayback();
-    }
-
-    void regenerateADSR() {
-        if (mode == EnvelopeMode::ADSR) {
-            markADSRDisplayDirty();
-            adsrCoefsDirty = true;
-        }
-    }
-
-    void setADSRTouchActive(bool active) {
-        if (mode != EnvelopeMode::ADSR) {
-            adsrSurfaceGate = false;
-            return;
-        }
-        adsrSurfaceGate = active;
     }
 
     void syncSharedOledThemeOverride() {
@@ -3188,7 +2897,6 @@ struct Evocation : Module {
             adsrGateHeld[c] = false;
             previousGateHigh[c] = false;
         }
-        adsrSurfaceGate = false;
         if (touchStripWidget) {
             touchStripWidget->clearPulses();
         }
@@ -3222,6 +2930,8 @@ struct Evocation : Module {
         }
         json_object_set_new(rootJ, "loopStates", loopStatesJ);
         json_object_set_new(rootJ, "loopModes", loopModesJ);
+        json_object_set_new(rootJ, "restartActiveGestureLoops",
+            json_boolean(getRestartActiveGestureLoops()));
 
         // Save invert states
         json_t* invertStatesJ = json_array();
@@ -3351,6 +3061,13 @@ struct Evocation : Module {
                 if (json_t* loopModeJ = json_array_get(loopModesJ, i))
                     setLoopMode((int)i, (int)json_integer_value(loopModeJ));
             }
+        }
+
+        // Patches saved before this option existed retain the historical
+        // restart-on-every-trigger behavior.
+        setRestartActiveGestureLoops(true);
+        if (json_t* restartLoopsJ = json_object_get(rootJ, "restartActiveGestureLoops")) {
+            setRestartActiveGestureLoops(json_is_true(restartLoopsJ));
         }
 
         // Load invert states
@@ -3528,7 +3245,6 @@ struct Evocation : Module {
         gestureDurationBackup = 2.0f;
         currentTriggerChannels = 0;
         currentGateChannels = 0;
-        adsrSurfaceGate = false;
         lastTouched = LastTouchedParam();
         trimLeadLightPulse = dsp::PulseGenerator();
         trimTailLightPulse = dsp::PulseGenerator();
@@ -3553,6 +3269,7 @@ struct Evocation : Module {
         adsrDecayContour = 0.5f;
         adsrSustainContour = 0.5f;
         adsrReleaseContour = 0.5f;
+        setRestartActiveGestureLoops(true);
         for (int i = 0; i < NUM_ENVELOPES; ++i) {
             setLoopMode(i, static_cast<int>(LoopMode::OFF));
             invertStates[i] = false;
@@ -3595,1633 +3312,9 @@ struct Evocation : Module {
 };
 
 // ADSRStageButtonQuantity Implementation
-std::string ADSRStageButtonQuantity::getLabel() {
-    Evocation* evocation = dynamic_cast<Evocation*>(module);
-    if (!evocation) return ParamQuantity::getLabel();
+#include "evocation/touch_strip.hpp"
 
-    const char* gestureLabels[] = {"Select Envelope 1", "Select Envelope 2", "Select Envelope 3", "Select Envelope 4"};
-    const char* adsrLabels[] = {"Select Attack", "Select Decay", "Select Sustain", "Select Release"};
-
-    if (evocation->mode == Evocation::EnvelopeMode::ADSR) {
-        return adsrLabels[stageIndex];
-    } else {
-        return gestureLabels[stageIndex];
-    }
-}
-
-// ADSRSpeedParamQuantity Implementation
-std::string ADSRSpeedParamQuantity::getLabel() {
-    Evocation* evocation = dynamic_cast<Evocation*>(module);
-    if (!evocation) return ParamQuantity::getLabel();
-
-    if (evocation->mode == Evocation::EnvelopeMode::ADSR) {
-        // Return label based on current envelope selection
-        int envIndex = evocation->getCurrentEnvelopeIndex();
-        const char* adsrLabels[] = {"Attack Time", "Decay Time", "Sustain Level", "Release Time"};
-        if (envIndex >= 0 && envIndex < Evocation::NUM_ENVELOPES) {
-            return adsrLabels[envIndex];
-        }
-        return "ADSR Parameter";
-    } else {
-        return "Selected Envelope Speed";
-    }
-}
-
-bool ADSRSpeedParamQuantity::useGestureMapping() const {
-    Evocation* evocation = dynamic_cast<Evocation*>(module);
-    if (!evocation) {
-        return false;
-    }
-    return evocation->mode == Evocation::EnvelopeMode::GESTURE;
-}
-
-float ADSRSpeedParamQuantity::mapControlToSpeed(float control) const {
-    float minV = minValue;
-    float maxControl = maxValue;
-    float controlRange = maxControl - minV;
-    float maxSpeed = std::min(GESTURE_SPEED_MAX, maxControl);
-    float speedRange = maxSpeed - minV;
-    if (controlRange <= 0.f || speedRange <= 0.f) {
-        return clamp(control, minV, maxSpeed);
-    }
-
-    float lowSpeedSpan = std::min(LOW_SPEED_MAX, speedRange);
-    float lowControlSpan = clamp(controlRange * LOW_RANGE_PORTION, 0.05f, controlRange - 0.05f);
-
-    float c = clamp(control, minV, maxControl);
-    if (c <= minV + lowControlSpan) {
-        float t = (c - minV) / lowControlSpan;
-        return minV + t * lowSpeedSpan;
-    }
-
-    float highControlSpan = controlRange - lowControlSpan;
-    float highSpeedSpan = speedRange - lowSpeedSpan;
-    if (highControlSpan <= 0.f || highSpeedSpan <= 0.f) {
-        return maxSpeed;
-    }
-    float t = (c - (minV + lowControlSpan)) / highControlSpan;
-    return minV + lowSpeedSpan + t * highSpeedSpan;
-}
-
-float ADSRSpeedParamQuantity::mapSpeedToControl(float speed) const {
-    float minV = minValue;
-    float maxControl = maxValue;
-    float controlRange = maxControl - minV;
-    float maxSpeed = std::min(GESTURE_SPEED_MAX, maxControl);
-    float speedRange = maxSpeed - minV;
-    if (controlRange <= 0.f || speedRange <= 0.f) {
-        return clamp(speed, minV, maxControl);
-    }
-
-    float lowSpeedSpan = std::min(LOW_SPEED_MAX, speedRange);
-    float lowControlSpan = clamp(controlRange * LOW_RANGE_PORTION, 0.05f, controlRange - 0.05f);
-
-    float s = clamp(speed, minV, maxSpeed);
-    if (s <= minV + lowSpeedSpan) {
-        float t = (s - minV) / lowSpeedSpan;
-        return minV + t * lowControlSpan;
-    }
-
-    float highControlSpan = controlRange - lowControlSpan;
-    float highSpeedSpan = speedRange - lowSpeedSpan;
-    if (highControlSpan <= 0.f || highSpeedSpan <= 0.f) {
-        return maxControl;
-    }
-    float t = (s - (minV + lowSpeedSpan)) / highSpeedSpan;
-    return minV + lowControlSpan + t * highControlSpan;
-}
-
-float ADSRSpeedParamQuantity::getValue() {
-    float raw = engine::ParamQuantity::getValue();
-    if (!useGestureMapping()) {
-        return raw;
-    }
-    return mapSpeedToControl(raw);
-}
-
-void ADSRSpeedParamQuantity::setValue(float value) {
-    if (!useGestureMapping()) {
-        engine::ParamQuantity::setValue(value);
-        return;
-    }
-    float mapped = mapControlToSpeed(value);
-    engine::ParamQuantity::setValue(mapped);
-}
-
-float ADSRSpeedParamQuantity::getDisplayValue() {
-    // Always show the actual speed value, not the stretched control value.
-    float value = engine::ParamQuantity::getValue();
-    if (useGestureMapping()) {
-        return clamp(value, minValue, GESTURE_SPEED_MAX);
-    }
-    return value;
-}
-
-void ADSRSpeedParamQuantity::setDisplayValue(float displayValue) {
-    // Treat display values as actual speed values.
-    if (useGestureMapping()) {
-        displayValue = clamp(displayValue, minValue, GESTURE_SPEED_MAX);
-    }
-    engine::ParamQuantity::setValue(displayValue);
-}
-
-// ADSRContourParamQuantity Implementation
-std::string ADSRContourParamQuantity::getLabel() {
-    Evocation* evocation = dynamic_cast<Evocation*>(module);
-    if (!evocation) return ParamQuantity::getLabel();
-
-    if (evocation->mode == Evocation::EnvelopeMode::ADSR) {
-        return "ADSR Contour";
-    }
-    return "Selected Envelope Phase";
-}
-
-void ADSRContourParamQuantity::setValue(float value) {
-    Evocation* evocation = dynamic_cast<Evocation*>(module);
-    if (evocation && evocation->mode == Evocation::EnvelopeMode::ADSR) {
-        value = Evocation::clampADSRContour(value);
-    }
-    engine::ParamQuantity::setValue(value);
-}
-
-std::string ADSRContourParamQuantity::getDisplayValueString() {
-    Evocation* evocation = dynamic_cast<Evocation*>(module);
-    if (evocation && evocation->mode == Evocation::EnvelopeMode::ADSR) {
-        return Evocation::adsrContourLabel(engine::ParamQuantity::getValue());
-    }
-    return ParamQuantity::getDisplayValueString();
-}
-
-// TouchStripWidget Method Implementations (after Evocation is fully defined)
-TouchStripWidget::TouchStripWidget(Evocation* module) {
-    this->module = module;
-    // Size will be set by the widget constructor based on SVG rect
-    box.size = Vec(0, 0);
-}
-
-void TouchStripWidget::onButton(const event::Button& e) {
-    if (!module) {
-        Widget::onButton(e);
-        return;
-    }
-
-    if (module->mode == Evocation::EnvelopeMode::ADSR) {
-        if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-            isDragging = true;
-            showTouch = true;
-            currentTouchPos = clampToBounds(resolveMouseLocal(e.pos));
-            glowIntensity = 1.0f;
-            if (!module->bufferHasData) {
-                module->generateADSREnvelope();
-            }
-            applyADSRTouch(true);
-            e.consume(this);
-        }
-        Widget::onButton(e);
-        return;
-    }
-
-    if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT) {
-        // Gesture mode recording
-        isDragging = true;
-        showTouch = true;
-        currentTouchPos = clampToBounds(resolveMouseLocal(e.pos));
-
-        module->startRecording();
-
-        lastSampleTime = -1.f;
-        recordSample(true);
-
-        glowIntensity = 1.0f;
-        e.consume(this);
-    }
-
-    Widget::onButton(e);
-}
-
-void TouchStripWidget::onDragStart(const event::DragStart& e) {
-    if (!module) return;
-    isDragging = true;
-    showTouch = true;
-}
-
-void TouchStripWidget::onDragMove(const event::DragMove& e) {
-    if (!module || !isDragging) return;
-    Vec fallbackPos = currentTouchPos.plus(e.mouseDelta);
-    currentTouchPos = clampToBounds(resolveMouseLocal(fallbackPos));
-
-    if (module->mode == Evocation::EnvelopeMode::ADSR) {
-        applyADSRTouch(false);
-        return;
-    }
-
-    recordSample();
-}
-
-void TouchStripWidget::onDragEnd(const event::DragEnd& e) {
-    if (!module) return;
-
-    isDragging = false;
-    showTouch = false;
-    glowIntensity = 0.0f;
-
-    // Clear light trail when done drawing
-    lightPulses.clear();
-    lastSampleTime = -1.f;
-
-    if (module->mode == Evocation::EnvelopeMode::ADSR) {
-        return;
-    }
-
-    // Stop recording in module
-    currentTouchPos = clampToBounds(resolveMouseLocal(currentTouchPos));
-    recordSample(true);
-    if (module->isRecording) {
-        module->stopRecording();
-    }
-}
-
-float TouchStripWidget::computeNormalizedVoltage() const {
-    if (box.size.y <= 0.f)
-        return 0.f;
-
-    // Use the full touch surface so its endpoints correspond exactly to the
-    // OLED's 10 V and 0 V graph lines. The former 8% bottom dead zone made the
-    // usable gesture range noticeably shorter than the visible strip.
-    float y = clamp(currentTouchPos.y, 0.0f, box.size.y);
-    return clamp(1.0f - y / box.size.y, 0.0f, 1.0f);
-}
-
-float TouchStripWidget::computeNormalizedHorizontal() const {
-    if (box.size.x <= 0.f)
-        return 0.f;
-    return clamp(currentTouchPos.x / box.size.x, 0.0f, 1.0f);
-}
-
-void TouchStripWidget::recordSample(bool force) {
-    if (!module || !module->isRecording)
-        return;
-
-    float currentTime = module->recordingTime;
-    if (!force && lastSampleTime >= 0.f && (currentTime - lastSampleTime) < MIN_SAMPLE_INTERVAL)
-        return;
-
-    float normalizedVoltage = computeNormalizedVoltage();
-    module->addEnvelopeSample(normalizedVoltage);
-    lastSampleTime = currentTime;
-
-    createPulse(currentTouchPos);
-}
-
-void TouchStripWidget::createPulse(Vec pos) {
-    LightPulse pulse;
-    pulse.pos = pos;
-    pulse.intensity = 1.0f;
-    lightPulses.push_back(pulse);
-
-    // Keep a manageable trail length so blending stays efficient
-    if (lightPulses.size() > 60) {
-        lightPulses.erase(lightPulses.begin());
-    }
-}
-
-void TouchStripWidget::clearPulses() {
-    lightPulses.clear();
-}
-
-Vec TouchStripWidget::clampToBounds(Vec pos) const {
-    pos.x = clamp(pos.x, 0.0f, box.size.x);
-    pos.y = clamp(pos.y, 0.0f, box.size.y);
-    return pos;
-}
-
-Vec TouchStripWidget::resolveMouseLocal(const Vec& fallback) {
-    if (!(APP && APP->scene))
-        return fallback;
-
-    Vec scenePos = APP->scene->getMousePos();
-    Vec widgetOrigin = getAbsoluteOffset(Vec());
-    float zoom = getAbsoluteZoom();
-    if (zoom <= 0.f) {
-        zoom = 1.f;
-    }
-
-    Vec local = scenePos.minus(widgetOrigin).div(zoom);
-    if (!local.isFinite())
-        return fallback;
-
-    return local;
-}
-
-void TouchStripWidget::resetForNewRecording() {
-    clearPulses();
-    isDragging = false;
-    showTouch = false;
-    glowIntensity = 0.0f;
-    lastSampleTime = -1.f;
-}
-
-void TouchStripWidget::applyADSRTouch(bool initial) {
-    if (!module || module->mode != Evocation::EnvelopeMode::ADSR)
-        return;
-
-    bool changed = false;
-    int currentStage = module->getCurrentEnvelopeIndex();
-
-    if (currentStage == 2) {
-        float sustainLevel = computeNormalizedVoltage();
-        if (std::fabs(sustainLevel - module->adsrSustainLevel) > 1e-3f) {
-            module->adsrSustainLevel = sustainLevel;
-            changed = true;
-            module->adsrCoefsDirty = true;
-        }
-        float knobValue = clamp(sustainLevel * Evocation::ADSR_SPEED_RANGE, 0.0f, Evocation::ADSR_SPEED_RANGE);
-        module->envSpeedControlCache = knobValue;
-        module->params[Evocation::ENV_SPEED_PARAM].setValue(knobValue);
-    } else {
-        // Attack, Decay, and Release all use the strip as a two-axis editor:
-        // horizontal position sets time and vertical position sets contour.
-        float timeMix = computeNormalizedHorizontal();
-        float timeRange = currentStage == 1
-            ? Evocation::ADSR_DECAY_TIME_RANGE
-            : Evocation::ADSR_TIME_RANGE;
-        float stageTime = Evocation::ADSR_TIME_MIN + timeMix * timeRange;
-        float stageContour = Evocation::clampADSRContour(computeNormalizedVoltage());
-
-        float& currentTime = module->adsrStageValue(currentStage);
-        if (std::fabs(stageTime - currentTime) > 1e-3f) {
-            currentTime = stageTime;
-            changed = true;
-            module->adsrCoefsDirty = true;
-        }
-
-        float& currentContour = module->adsrStageContour(currentStage);
-        if (std::fabs(stageContour - currentContour) > 1e-3f) {
-            currentContour = stageContour;
-            module->markContourDirty(currentStage);
-            changed = true;
-        }
-
-        float normalized = clamp((currentTime - Evocation::ADSR_TIME_MIN) / timeRange, 0.0f, 1.0f);
-        float knobValue = normalized * Evocation::ADSR_SPEED_RANGE;
-        module->envSpeedControlCache = knobValue;
-        module->params[Evocation::ENV_SPEED_PARAM].setValue(knobValue);
-        module->envPhaseControlCache = currentContour;
-        module->params[Evocation::ENV_PHASE_PARAM].setValue(currentContour);
-    }
-
-    if (!changed && !initial)
-        return;
-
-    module->markADSRDisplayDirty();
-
-}
-
-void TouchStripWidget::step() {
-    Widget::step();
-
-    if (module) {
-        if (module->isRecording) {
-            if (isDragging) {
-                currentTouchPos = clampToBounds(resolveMouseLocal(currentTouchPos));
-                recordSample();
-            }
-        } else {
-            if (module->mode == Evocation::EnvelopeMode::GESTURE && isDragging) {
-                isDragging = false;
-                showTouch = false;
-                glowIntensity = 0.0f;
-            }
-            lastSampleTime = -1.f;
-        }
-    }
-
-    float sampleTime = (APP && APP->engine) ? APP->engine->getSampleTime() : 1.f / 60.f;
-    const float decayPerSecond = 1.8f;
-
-    for (auto& pulse : lightPulses) {
-        pulse.intensity -= decayPerSecond * sampleTime;
-        pulse.intensity = fmaxf(pulse.intensity, 0.0f);
-    }
-
-    lightPulses.erase(std::remove_if(lightPulses.begin(), lightPulses.end(), [](const LightPulse& pulse) {
-        return pulse.intensity <= 0.01f;
-    }), lightPulses.end());
-
-    // Fade glow
-    if (glowIntensity > 0.0f && !isDragging) {
-        glowIntensity -= APP->engine->getSampleTime() * 2.0f; // Fade over 0.5 seconds
-        glowIntensity = fmaxf(0.0f, glowIntensity);
-    }
-}
-
-void TouchStripWidget::drawLayer(const DrawArgs& args, int layer) {
-    if (layer == 1) {
-        drawTouchStrip(args);
-    }
-    Widget::drawLayer(args, layer);
-}
-
-void TouchStripWidget::drawTouchStrip(const DrawArgs& args) {
-    nvgSave(args.vg);
-
-    // Clip to widget bounds
-    nvgScissor(args.vg, 0, 0, box.size.x, box.size.y);
-
-    // Draw background gradient
-    drawBackground(args);
-
-    // Draw current touch position
-    if (showTouch && isDragging) {
-        drawCurrentTouch(args);
-    }
-
-    // Draw LED pulses following the gesture trail only during capture
-    if (module && module->isRecording) {
-        drawPulses(args);
-    }
-
-    // Recording glow border (inside scissor so it clips correctly)
-    drawBorder(args);
-
-    nvgRestore(args.vg);
-}
-
-void TouchStripWidget::drawBackground(const DrawArgs& args) {
-    nvgBeginPath(args.vg);
-    const float borderRadius = 8.0f;
-    nvgRoundedRect(args.vg, 0, 0, box.size.x, box.size.y, borderRadius);
-
-    // A shallow basin, not a plate. This is CapacitiveTouchSwitch's dish idea
-    // ported to a surface you travel across — but permanent, which is the
-    // opposite call from the pads. On a button, standing concavity reads as
-    // "already held down"; on a large touch surface it reads as a hollow you
-    // can move a finger around inside, and that is an invitation.
-    //
-    // Lighting follows TouchStripBezelWidget rather than strict basin physics.
-    // The bezel puts its catch light along the top edge and falls away toward
-    // the bottom; shading this surface the other way (top wall in shade, far
-    // wall lit) is what a hollow really does, but it reversed the contrast at
-    // both seams and the two parts read as separately lit objects. Matching the
-    // bezel keeps them one piece of hardware. Depth now comes from the
-    // four-sided wall shading and the seam, not from a directional ramp.
-    //
-    // The surface is portrait (roughly 88 x 236 px), so every depth cue below
-    // is scaled off the NARROW axis. Keyed to the long axis they turn into a
-    // full-height brightness ramp, which reads as a lit wall rather than a
-    // basin and eats the contrast the gesture trail needs.
-    const float shortSide = std::min(box.size.x, box.size.y);
-
-    // Light along the top, falling away downward — same sense as the bezel.
-    // This ramp is the surface's main event, so it is given real range. Note
-    // that the wall shading below multiplies into it, so the effective top is
-    // dimmer than the stop suggests; the stops have to be set generously or the
-    // whole surface settles into one flat mid-tone with no lit region at all.
-    NVGpaint base = nvgLinearGradient(args.vg, 0, 0, 0, box.size.y,
-        nvgRGBA(150, 120, 72, 255),
-        nvgRGBA(56, 40, 23, 255));
-    nvgFillPaint(args.vg, base);
-    nvgFill(args.vg);
-
-    // Inner shadow on all four sides — the basin's walls. Feathered on the
-    // narrow axis so the sides read as curving away rather than as a step.
-    // Direction-neutral, so it survives the lighting flip above.
-    //
-    // Kept deliberately tight and light. At a 0.30 feather this reached ~26 px
-    // in from each edge of an 88 px-wide surface, which is most of the width,
-    // and multiplied the vertical ramp down into a uniform murk. It is an edge
-    // treatment; the ramp above is what should be read.
-    nvgBeginPath(args.vg);
-    nvgRoundedRect(args.vg, 0, 0, box.size.x, box.size.y, borderRadius);
-    NVGpaint walls = nvgBoxGradient(args.vg,
-        -1.0f, -1.0f, box.size.x + 2.0f, box.size.y + 2.0f,
-        borderRadius, shortSide * 0.20f,
-        nvgRGBA(0, 0, 0, 0), nvgRGBA(0, 0, 0, 58));
-    nvgFillPaint(args.vg, walls);
-    nvgFill(args.vg);
-
-    // Extra occlusion pooling along the bottom, the far end of the throw. Light
-    // by itself — it is the third dark layer down there, so it only needs to
-    // tip the falloff, not carry it.
-    nvgBeginPath(args.vg);
-    nvgRoundedRect(args.vg, 0, 0, box.size.x, box.size.y, borderRadius);
-    NVGpaint lip = nvgLinearGradient(args.vg,
-        0, box.size.y - shortSide * 0.34f, 0, box.size.y,
-        nvgRGBA(0, 0, 0, 0),
-        nvgRGBA(0, 0, 0, 40));
-    nvgFillPaint(args.vg, lip);
-    nvgFill(args.vg);
-
-    // Grazing light spilling over the top lip onto the near wall. Lifts under
-    // the cursor, so the surface announces itself before it is touched.
-    {
-        const float lift = hovered ? 1.f : 0.f;
-        const float inset = 1.6f;
-        const float yTop = inset;
-        NVGpaint graze = nvgLinearGradient(args.vg,
-            0, yTop, 0, yTop + shortSide * 0.30f,
-            nvgRGBA(255, 226, 160, (int)(40 + 34 * lift)),
-            nvgRGBA(255, 226, 160, 0));
-        nvgBeginPath(args.vg);
-        nvgRoundedRect(args.vg, inset, inset,
-            box.size.x - inset * 2.f, box.size.y - inset * 2.f, borderRadius - 1.f);
-        nvgFillPaint(args.vg, graze);
-        nvgFill(args.vg);
-
-        // Crisp hairline along the top lip, plus the two side walls catching a
-        // little of the same light. Together they close the basin.
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, borderRadius, yTop);
-        nvgLineTo(args.vg, box.size.x - borderRadius, yTop);
-        nvgStrokeColor(args.vg, nvgRGBA(255, 236, 186, (int)(56 + 48 * lift)));
-        nvgStrokeWidth(args.vg, 0.8f);
-        nvgStroke(args.vg);
-
-        NVGpaint sideGraze = nvgLinearGradient(args.vg,
-            0, 0, box.size.x, 0,
-            nvgRGBA(255, 230, 170, (int)(22 + 16 * lift)),
-            nvgRGBA(255, 230, 170, (int)(22 + 16 * lift)));
-        nvgBeginPath(args.vg);
-        nvgRoundedRect(args.vg, inset, inset,
-            box.size.x - inset * 2.f, box.size.y - inset * 2.f, borderRadius - 1.f);
-        nvgRoundedRect(args.vg, inset + 1.2f, inset,
-            box.size.x - (inset + 1.2f) * 2.f, box.size.y - inset * 2.f, borderRadius - 1.f);
-        nvgPathWinding(args.vg, NVG_HOLE);
-        nvgFillPaint(args.vg, sideGraze);
-        nvgFill(args.vg);
-    }
-
-    // Brushed metal texture (horizontal strokes)
-    nvgSave(args.vg);
-    nvgScissor(args.vg, 0, 0, box.size.x, box.size.y);
-    nvgStrokeWidth(args.vg, 0.65f);
-    nvgStrokeColor(args.vg, nvgRGBA(255, 230, 180, 10));
-    const int horizontalStrokes = 12;
-    for (int i = 1; i < horizontalStrokes; i++) {
-        float y = (box.size.y / horizontalStrokes) * i;
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, 0, y);
-        nvgLineTo(args.vg, box.size.x, y);
-        nvgStroke(args.vg);
-    }
-
-    // Subtle segmentation to reference LED ladders
-    nvgStrokeWidth(args.vg, 0.9f);
-    nvgStrokeColor(args.vg, nvgRGBA(255, 207, 130, 20));
-    const int segments = 4;
-    for (int i = 1; i < segments; i++) {
-        float x = (box.size.x / segments) * i;
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, x, 4.0f);
-        nvgLineTo(args.vg, x, box.size.y - 4.0f);
-        nvgStroke(args.vg);
-    }
-    nvgRestore(args.vg);
-}
-
-void TouchStripWidget::drawCurrentTouch(const DrawArgs& args) {
-    // Elegant, magical glow anchored to the finger position
-    NVGpaint aura = nvgRadialGradient(
-        args.vg,
-        currentTouchPos.x,
-        currentTouchPos.y,
-        0.0f,
-        9.0f, // Reduced from 18.0f
-        nvgRGBA(255, 230, 180, 160),
-        nvgRGBA(255, 150, 50, 0)
-    );
-    nvgGlobalCompositeOperation(args.vg, NVG_LIGHTER);
-    nvgBeginPath(args.vg);
-    nvgCircle(args.vg, currentTouchPos.x, currentTouchPos.y, 9.0f);
-    nvgFillPaint(args.vg, aura);
-    nvgFill(args.vg);
-
-    // Sharp, crisp core highlight
-    nvgGlobalCompositeOperation(args.vg, NVG_SOURCE_OVER);
-    nvgBeginPath(args.vg);
-    nvgCircle(args.vg, currentTouchPos.x, currentTouchPos.y, 1.2f); // Reduced from 2.0f
-    nvgFillColor(args.vg, nvgRGBA(255, 255, 255, 240));
-    nvgFill(args.vg);
-}
-
-void TouchStripWidget::drawPulses(const DrawArgs& args) {
-    nvgGlobalCompositeOperation(args.vg, NVG_LIGHTER);
-    for (const auto& pulse : lightPulses) {
-        if (pulse.intensity <= 0.0f)
-            continue;
-
-        float normalized = clamp(pulse.intensity, 0.0f, 1.0f);
-
-        // Smooth, ethereal trailing particles instead of clunky rounded rects
-        float radius = clamp(7.0f * normalized, 1.0f, 9.0f); // Reduced from max 18.0f
-        
-        NVGpaint tailGlow = nvgRadialGradient(
-            args.vg, 
-            pulse.pos.x, 
-            pulse.pos.y, 
-            0.0f, 
-            radius,
-            nvgRGBA(255, 200, 100, (int)(150 * normalized)),
-            nvgRGBA(255, 120, 50, 0)
-        );
-        
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, pulse.pos.x, pulse.pos.y, radius);
-        nvgFillPaint(args.vg, tailGlow);
-        nvgFill(args.vg);
-        
-        // Tiny intense core for each particle
-        float coreRadius = clamp(1.2f * normalized, 0.2f, 1.5f); // Reduced from max 3.0f
-        nvgBeginPath(args.vg);
-        nvgCircle(args.vg, pulse.pos.x, pulse.pos.y, coreRadius);
-        nvgFillColor(args.vg, nvgRGBA(255, 255, 255, (int)(200 * normalized)));
-        nvgFill(args.vg);
-    }
-    nvgGlobalCompositeOperation(args.vg, NVG_SOURCE_OVER);
-}
-
-void TouchStripWidget::drawBorder(const DrawArgs& args) {
-    // Keep the recording band close to the touch surface's outer edge while
-    // retaining enough inset for the rounded stroke to stay inside its clip.
-    const float inset = 2.0f;
-    const float r = 6.0f;
-
-    if (module && module->isRecording) {
-        // Tight, sophisticated pulsing border instead of a wide messy stroke
-        float t = system::getTime() * 5.0f;
-        float glow = 0.4f + 0.6f * sinf(t);
-
-        // Very tight outer aura (additive)
-        nvgGlobalCompositeOperation(args.vg, NVG_LIGHTER);
-        nvgBeginPath(args.vg);
-        nvgRoundedRect(args.vg, inset, inset,
-            box.size.x - inset * 2.f, box.size.y - inset * 2.f, r);
-        nvgStrokeColor(args.vg, nvgRGBA(255, 200, 100, (int)(glow * 110)));
-        nvgStrokeWidth(args.vg, 1.8f);
-        nvgStroke(args.vg);
-
-        // Crisp intense inner line
-        nvgGlobalCompositeOperation(args.vg, NVG_SOURCE_OVER);
-        nvgBeginPath(args.vg);
-        nvgRoundedRect(args.vg, inset, inset,
-            box.size.x - inset * 2.f, box.size.y - inset * 2.f, r);
-        nvgStrokeColor(args.vg, nvgRGBA(255, 240, 220, (int)(glow * 160 + 95)));
-        nvgStrokeWidth(args.vg, 0.7f);
-        nvgStroke(args.vg);
-    }
-}
-
-// Brass bezel drawn behind the touch strip in Z-order.
-// Lives in draw() (layer 0, normal blending) so it never additively glows.
-// box.size = touch strip size + 2*BZ on each side;
-// box.pos  = touch strip pos  - Vec(BZ, BZ).
-struct TouchStripBezelWidget : widget::Widget {
-    static constexpr float BZ  = 5.0f;   // ring thickness (px)
-    static constexpr float PAD = 2.5f;   // shadow bleed outside widget (px)
-
-    void draw(const DrawArgs& args) override {
-        NVGcontext* vg = args.vg;
-        const float w = box.size.x;
-        const float h = box.size.y;
-        const float rOuter = 10.0f;
-        const float rInner = 8.0f;
-
-        auto drawFrame = [&](float ox, float oy, float ow, float oh, float rO,
-                             float ix, float iy, float iw, float ih, float rI) {
-            nvgBeginPath(vg);
-            nvgRoundedRect(vg, ox, oy, ow, oh, rO);
-            nvgRoundedRect(vg, ix, iy, iw, ih, rI);
-            nvgPathWinding(vg, NVG_HOLE);
-        };
-
-        nvgSave(vg);
-
-        // 1. Outer recess shadow
-        drawFrame(-PAD, -PAD, w + PAD*2, h + PAD*2, rOuter + PAD,
-                  0, 0, w, h, rOuter);
-        NVGpaint shadow = nvgBoxGradient(vg, -PAD, -PAD, w+PAD*2, h+PAD*2,
-            rOuter+PAD, PAD*2, nvgRGBA(0,0,0,0), nvgRGBA(0,0,0,90));
-        nvgFillPaint(vg, shadow);
-        nvgFill(vg);
-
-        // 2. Main brass body
-        drawFrame(0, 0, w, h, rOuter, BZ, BZ, w-BZ*2, h-BZ*2, rInner);
-        NVGpaint brass = nvgLinearGradient(vg, 0, 0, w*0.35f, h,
-            nvgRGBA(164,131,86,246), nvgRGBA(60,40,20,250));
-        nvgFillPaint(vg, brass);
-        nvgFill(vg);
-
-        // 3. Top catch light
-        drawFrame(0, 0, w, h, rOuter, BZ, BZ, w-BZ*2, h-BZ*2, rInner);
-        NVGpaint catchLight = nvgLinearGradient(vg, 0, 0, 0, BZ*2.2f,
-            nvgRGBA(245,224,188,80), nvgRGBA(0,0,0,0));
-        nvgFillPaint(vg, catchLight);
-        nvgFill(vg);
-
-        // 4. Inner lip
-        const float lip = BZ * 0.3f;
-        drawFrame(BZ, BZ, w-BZ*2, h-BZ*2, rInner,
-                  BZ+lip, BZ+lip, w-(BZ+lip)*2, h-(BZ+lip)*2, rInner-1);
-        NVGpaint lipShade = nvgLinearGradient(vg, 0, 0, w, h,
-            nvgRGBA(14,14,16,220), nvgRGBA(108,80,48,120));
-        nvgFillPaint(vg, lipShade);
-        nvgFill(vg);
-
-        // 5. Outer edge highlight
-        nvgBeginPath(vg);
-        nvgRoundedRect(vg, 0.5f, 0.5f, w-1, h-1, rOuter);
-        nvgStrokeColor(vg, nvgRGBA(225,203,168,34));
-        nvgStrokeWidth(vg, 0.8f);
-        nvgStroke(vg);
-
-        // 6. Inner edge definition
-        nvgBeginPath(vg);
-        nvgRoundedRect(vg, BZ-0.2f, BZ-0.2f, w-BZ*2+0.4f, h-BZ*2+0.4f, rInner);
-        nvgStrokeColor(vg, nvgRGBA(20,14,10,145));
-        nvgStrokeWidth(vg, 0.9f);
-        nvgStroke(vg);
-
-        nvgRestore(vg);
-    }
-};
-
-// Main Widget
-
-// OLED screen color theme palette
-struct OledThemePalette {
-    NVGcolor waveform;      // Envelope waveform stroke
-    NVGcolor primaryText;   // Info text (speed, phase, invert, loop)
-    NVGcolor valueText;     // Parameter value display
-    NVGcolor accentText;    // Duration and envelope label
-    NVGcolor dimText;       // Parameter name
-    NVGcolor flashText;     // Selection flash and recording text
-    NVGcolor gridCenter;    // 5V reference line
-    NVGcolor gridBounds;    // 0V/10V reference lines
-    NVGcolor progressBg;    // Progress bar background
-    NVGcolor progressFill;  // Progress bar fill
-    NVGcolor envPoints;     // Envelope sample dots
-    NVGcolor emptyText;     // Placeholder text
-    static constexpr int NUM_VOICE_SHADES = 6;
-    NVGcolor voiceColors[NUM_VOICE_SHADES]; // Per-voice playback scanline shades
-};
-
-static const OledThemePalette OLED_THEMES[] = {
-    // 0: Phosphor - Green terminal CRT (default)
-    {
-        nvgRGBA(0, 255, 68, 255),        // waveform
-        nvgRGBA(0, 255, 68, 200),        // primaryText
-        nvgRGBA(160, 255, 180, 255),     // valueText
-        nvgRGBA(80, 255, 120, 235),      // accentText
-        nvgRGBA(100, 200, 120, 200),     // dimText
-        nvgRGBA(80, 220, 100, 240),      // flashText
-        nvgRGBA(0, 160, 40, 35),         // gridCenter
-        nvgRGBA(0, 200, 60, 70),         // gridBounds
-        nvgRGBA(30, 80, 40, 100),        // progressBg
-        nvgRGBA(0, 255, 68, 255),        // progressFill
-        nvgRGBA(180, 255, 200, 255),     // envPoints
-        nvgRGBA(60, 130, 80, 180),       // emptyText
-        {                                // voiceColors
-            nvgRGBA(180, 255, 200, 255),
-            nvgRGBA(160, 245, 185, 240),
-            nvgRGBA(140, 235, 170, 225),
-            nvgRGBA(120, 225, 155, 210),
-            nvgRGBA(100, 215, 140, 195),
-            nvgRGBA(85, 205, 125, 180)
-        }
-    },
-    // 1: Lunar - Cool cyan (more cyan, less blue for better visibility)
-    {
-        nvgRGBA(0, 230, 255, 255),       // waveform (bright cyan)
-        nvgRGBA(0, 230, 255, 200),       // primaryText
-        nvgRGBA(180, 245, 255, 255),     // valueText
-        nvgRGBA(100, 220, 255, 235),     // accentText (more cyan)
-        nvgRGBA(100, 190, 220, 200),     // dimText
-        nvgRGBA(120, 220, 245, 240),     // flashText
-        nvgRGBA(0, 150, 200, 35),        // gridCenter (cyan)
-        nvgRGBA(0, 180, 255, 70),        // gridBounds (cyan)
-        nvgRGBA(30, 80, 110, 100),       // progressBg
-        nvgRGBA(0, 230, 255, 255),       // progressFill (bright cyan)
-        nvgRGBA(200, 245, 255, 255),     // envPoints
-        nvgRGBA(70, 130, 160, 180),      // emptyText
-        {                                // voiceColors
-            nvgRGBA(200, 245, 255, 255),
-            nvgRGBA(180, 230, 255, 240),
-            nvgRGBA(160, 215, 250, 225),
-            nvgRGBA(140, 200, 245, 210),
-            nvgRGBA(120, 185, 240, 195),
-            nvgRGBA(100, 170, 230, 180)
-        }
-    },
-    // 2: Solar - Warm yellow/gold
-    {
-        nvgRGBA(255, 237, 68, 255),      // waveform (bright yellow)
-        nvgRGBA(255, 237, 68, 200),      // primaryText
-        nvgRGBA(255, 250, 180, 255),     // valueText
-        nvgRGBA(255, 220, 80, 235),      // accentText
-        nvgRGBA(200, 185, 100, 200),     // dimText
-        nvgRGBA(220, 200, 80, 240),      // flashText
-        nvgRGBA(180, 160, 0, 35),        // gridCenter
-        nvgRGBA(220, 200, 60, 70),       // gridBounds
-        nvgRGBA(80, 75, 30, 100),        // progressBg
-        nvgRGBA(255, 237, 68, 255),      // progressFill
-        nvgRGBA(255, 250, 200, 255),     // envPoints
-        nvgRGBA(130, 120, 60, 180),      // emptyText
-        {                                // voiceColors
-            nvgRGBA(255, 250, 180, 255),
-            nvgRGBA(255, 240, 160, 240),
-            nvgRGBA(245, 230, 140, 225),
-            nvgRGBA(235, 220, 120, 210),
-            nvgRGBA(225, 210, 100, 195),
-            nvgRGBA(215, 200, 85, 180)
-        }
-    },
-    // 3: Amber - Classic warm CRT orange/amber
-    {
-        nvgRGBA(255, 176, 0, 255),       // waveform
-        nvgRGBA(255, 176, 0, 200),       // primaryText
-        nvgRGBA(255, 220, 140, 255),     // valueText
-        nvgRGBA(255, 140, 40, 235),      // accentText
-        nvgRGBA(180, 140, 60, 200),      // dimText
-        nvgRGBA(200, 160, 40, 240),      // flashText
-        nvgRGBA(160, 100, 0, 35),        // gridCenter
-        nvgRGBA(200, 120, 0, 70),        // gridBounds
-        nvgRGBA(80, 60, 20, 100),        // progressBg
-        nvgRGBA(255, 176, 0, 255),       // progressFill
-        nvgRGBA(255, 230, 160, 255),     // envPoints
-        nvgRGBA(130, 100, 50, 180),      // emptyText
-        {                                // voiceColors
-            nvgRGBA(255, 220, 130, 255),
-            nvgRGBA(255, 200, 110, 240),
-            nvgRGBA(245, 180, 90, 225),
-            nvgRGBA(235, 165, 75, 210),
-            nvgRGBA(225, 150, 60, 195),
-            nvgRGBA(215, 135, 50, 180)
-        }
-    }
-};
-
-// Rack's SvgWidget keeps drawing at the SVG's native size when its box is
-// resized. The Evocation screen follows a panel-authored rectangle, so scale
-// the bezel/glass artwork to that rectangle instead of leaving a gap whenever
-// the panel dimensions change.
-struct EvocationScaledSvgWidget : widget::SvgWidget {
-    void draw(const DrawArgs& args) override {
-        if (!svg)
-            return;
-
-        Vec svgSize = svg->getSize();
-        if (svgSize.x <= 0.f || svgSize.y <= 0.f)
-            return;
-
-        nvgSave(args.vg);
-        nvgScale(args.vg, box.size.x / svgSize.x, box.size.y / svgSize.y);
-        widget::SvgWidget::draw(args);
-        nvgRestore(args.vg);
-    }
-};
-
-// OLED Display Widget
-struct EvocationOLEDDisplay : FramebufferWidget {
-    Evocation* module = nullptr;
-    EvocationScaledSvgWidget* background = nullptr;
-    std::shared_ptr<Font> font;
-    enum DragMarker {
-        DRAG_NONE = -1,
-        DRAG_START = 0,
-        DRAG_END = 1
-    };
-    int dragMarker = DRAG_NONE;
-    Vec dragPointer;
-
-    explicit EvocationOLEDDisplay(Evocation* module) {
-        this->module = module;
-        oversample = 2.f;
-        background = new EvocationScaledSvgWidget();
-        background->setSvg(Svg::load(asset::plugin(pluginInstance, "res/ui/feedback_oled.svg")));
-        addChild(background);
-        box.size = background->box.size;
-    }
-
-    Rect envelopeGraphRect() const {
-        constexpr float labelHeight = 13.f;
-        constexpr float topPadding = 14.f;
-        constexpr float bottomPadding = 6.f;
-        constexpr float sidePadding = 8.f;
-        constexpr float verticalMargin = 2.f;
-        return Rect(
-            Vec(sidePadding, topPadding + verticalMargin),
-            Vec(box.size.x - sidePadding * 2.f,
-                box.size.y - topPadding - bottomPadding - labelHeight - verticalMargin * 2.f));
-    }
-
-    Rect clockFitControlRect() const {
-        // Clock fit belongs to the timing-mode control in the center column. Keep
-        // its hit target above the graph so it cannot interfere with loop-marker drag.
-        constexpr float topRowHeight = 16.f;
-        constexpr float bezelInset = 4.5f;
-        float columnWidth = (box.size.x - bezelInset * 2.f) / 3.f;
-        return Rect(Vec(bezelInset + columnWidth, 0.f), Vec(columnWidth, topRowHeight));
-    }
-
-    Vec resolvedMouse(const Vec& fallback) {
-        if (!(APP && APP->scene))
-            return fallback;
-        Vec local = APP->scene->getMousePos()
-            .minus(getAbsoluteOffset(Vec()))
-            .div(std::max(getAbsoluteZoom(), 0.001f));
-        return local.isFinite() ? local : fallback;
-    }
-
-    bool loopMarkersVisible() const {
-        return module
-            && module->mode == Evocation::EnvelopeMode::GESTURE
-            && module->isLoopEnabled(module->getCurrentEnvelopeIndex())
-            && module->hasRecordedEnvelope()
-            && !module->isRecording
-            && !module->isSelectionFlashActive()
-            && !(module->lastTouched.hasParam && module->lastTouched.timer > 0.f);
-    }
-
-    float loopMarkerX(int marker) const {
-        if (!module)
-            return 0.f;
-        Rect graph = envelopeGraphRect();
-        int envIndex = module->getCurrentEnvelopeIndex();
-        float phase = marker == DRAG_START
-            ? module->getLoopStartPoint(envIndex)
-            : module->getLoopEndPoint(envIndex);
-        return graph.pos.x + phase * graph.size.x;
-    }
-
-    int markerAt(Vec point) const {
-        if (!loopMarkersVisible())
-            return DRAG_NONE;
-        Rect graph = envelopeGraphRect();
-        if (point.y < graph.pos.y - 5.f || point.y > graph.pos.y + graph.size.y + 5.f)
-            return DRAG_NONE;
-        float startDistance = std::fabs(point.x - loopMarkerX(DRAG_START));
-        float endDistance = std::fabs(point.x - loopMarkerX(DRAG_END));
-        constexpr float hitRadius = 7.f;
-        if (startDistance > hitRadius && endDistance > hitRadius)
-            return DRAG_NONE;
-        return startDistance <= endDistance ? DRAG_START : DRAG_END;
-    }
-
-    void moveDraggedMarker(Vec point) {
-        if (!module || dragMarker == DRAG_NONE)
-            return;
-        Rect graph = envelopeGraphRect();
-        float phase = clamp((point.x - graph.pos.x) / std::max(graph.size.x, 1.f), 0.f, 1.f);
-        int envIndex = module->getCurrentEnvelopeIndex();
-        if (dragMarker == DRAG_START)
-            module->setLoopStartPoint(envIndex, phase);
-        else
-            module->setLoopEndPoint(envIndex, phase);
-        dirty = true;
-    }
-
-    void onButton(const event::Button& e) override {
-        if (e.button == GLFW_MOUSE_BUTTON_LEFT && e.action == GLFW_PRESS) {
-            Vec point = resolvedMouse(e.pos);
-            if (module
-                && module->mode == Evocation::EnvelopeMode::GESTURE
-                && module->hasRecordedEnvelope()
-                && clockFitControlRect().contains(point)) {
-                module->cycleClockFitMode(module->getCurrentEnvelopeIndex());
-                dirty = true;
-                e.consume(this);
-                return;
-            }
-            int marker = markerAt(point);
-            if (marker != DRAG_NONE) {
-                dragMarker = marker;
-                dragPointer = point;
-                moveDraggedMarker(point);
-                e.consume(this);
-                return;
-            }
-        }
-        Widget::onButton(e);
-    }
-
-    void onDragStart(const event::DragStart& e) override {
-        // The active marker is selected on mouse-down so a click without
-        // movement leaves the boundary unchanged.
-        if (dragMarker == DRAG_NONE)
-            Widget::onDragStart(e);
-    }
-
-    void onDragMove(const event::DragMove& e) override {
-        if (dragMarker == DRAG_NONE) {
-            Widget::onDragMove(e);
-            return;
-        }
-        dragPointer = resolvedMouse(dragPointer.plus(e.mouseDelta));
-        moveDraggedMarker(dragPointer);
-    }
-
-    void onDragEnd(const event::DragEnd& e) override {
-        if (dragMarker == DRAG_NONE) {
-            Widget::onDragEnd(e);
-            return;
-        }
-        dragMarker = DRAG_NONE;
-    }
-
-    void step() override {
-        if (background) {
-            background->box.pos = Vec();
-            background->box.size = box.size;
-        }
-        dirty = true;
-        FramebufferWidget::step();
-    }
-
-    void draw(const DrawArgs& args) override {
-        Widget::draw(args);
-        drawContent(args);
-    }
-
-  private:
-    void ensureFont() {
-        if (!(APP && APP->window))
-            return;
-        if (!font)
-            font = APP->window->loadFont(asset::system("res/fonts/ShareTechMono-Regular.ttf"));
-    }
-
-    float modalRowY(int row) const {
-        constexpr float topInset = 8.f;
-        constexpr float bottomInset = 8.f;
-        const float usableHeight = std::max(box.size.y - topInset - bottomInset, 1.f);
-        const float positions[3] = {0.18f, 0.50f, 0.82f};
-        return topInset + usableHeight * positions[clamp(row, 0, 2)];
-    }
-
-    float performanceColumnX(int column) const {
-        constexpr float inset = 3.f;
-        const float columnWidth = (box.size.x - inset * 2.f) / 3.f;
-        return inset + columnWidth * (clamp(column, 0, 2) + 0.5f);
-    }
-
-    void drawModalText(NVGcontext* vg, const std::string& text, int row,
-                       float fontSize, NVGcolor color) const {
-        if (text.empty())
-            return;
-        nvgFontSize(vg, fontSize);
-        nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
-        nvgFillColor(vg, color);
-        nvgText(vg, box.size.x * 0.5f, modalRowY(row), text.c_str(), nullptr);
-    }
-
-    void drawPerformanceValue(NVGcontext* vg, const std::string& text,
-                              int column, NVGcolor color) const {
-        constexpr float inset = 3.f;
-        constexpr float fontSize = 9.f;
-        constexpr float top = 4.5f;
-        const float columnWidth = (box.size.x - inset * 2.f) / 3.f;
-        const float cellX = inset + columnWidth * clamp(column, 0, 2);
-
-        // Each value owns a fixed cell. Clipping is preferable to allowing a
-        // changing string to resize itself or push into the adjacent column.
-        nvgSave(vg);
-        nvgScissor(vg, cellX + 1.f, 3.f, columnWidth - 2.f, 13.f);
-        nvgFontSize(vg, fontSize);
-        nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_TOP);
-        nvgFillColor(vg, color);
-        nvgText(vg, performanceColumnX(column), top, text.c_str(), nullptr);
-        nvgRestore(vg);
-    }
-
-    void drawContent(const DrawArgs& args) {
-        ensureFont();
-        nvgSave(args.vg);
-        if (!module) {
-            nvgRestore(args.vg);
-            return;
-        }
-
-        // Clip all NanoVG content to the inner screen area — the SVG bezel is
-        // 2.5px wide, so 3px gives a clean margin without cutting into content.
-        static constexpr float kBezelInset = 3.0f;
-        nvgScissor(args.vg, kBezelInset, kBezelInset,
-                   box.size.x - kBezelInset * 2.0f,
-                   box.size.y - kBezelInset * 2.0f);
-
-        // Resolve current color theme
-        int themeIdx = module->getEffectiveOledTheme();
-        const OledThemePalette& t = OLED_THEMES[themeIdx];
-
-        // Define safe display area (inside bezel)
-        const float padding = 6.0f;
-        const float safeWidth = box.size.x - (padding * 2.0f);
-
-        int envIndex = module->getCurrentEnvelopeIndex();
-        envIndex = clamp(envIndex, 0, Evocation::NUM_ENVELOPES - 1);
-
-        bool flash = module->isSelectionFlashActive();
-        // Only show flash in Gesture mode
-        if (flash && module->mode == Evocation::EnvelopeMode::GESTURE) {
-            std::string envelopeText = string::f("ENV %d", envIndex + 1);
-            if (font) {
-                nvgFontFaceId(args.vg, font->handle);
-                drawModalText(args.vg, envelopeText, 0, 11.f, t.dimText);
-                drawModalText(args.vg, "SELECTED", 1, 18.f, t.flashText);
-                drawModalText(args.vg, "GESTURE", 2, 10.f, t.primaryText);
-            }
-            nvgRestore(args.vg);
-            return;
-        }
-
-        // Show recording indicator in Gesture mode
-        if (module->isRecording && module->mode == Evocation::EnvelopeMode::GESTURE && font) {
-            nvgFontFaceId(args.vg, font->handle);
-            // Name the destination while the take is being played, not after.
-            // With Recollect alternating A/B on its own, "ENV 1" alone left
-            // no way to know which memory was about to be written.
-            const int target = module->recollectRecordTarget();
-            const std::string head = target >= 0
-                ? string::f("ENV %d > %s", envIndex + 1, target == 0 ? "A" : "B")
-                : string::f("ENV %d", envIndex + 1);
-            drawModalText(args.vg, head, 0, 11.f, t.dimText);
-            drawModalText(args.vg, "RECORDING", 1, 17.f, t.flashText);
-
-            // Progress bar
-            float progress = clamp(module->recordingTime / module->maxRecordingTime, 0.f, 1.f);
-            const float barWidth = safeWidth * 0.76f;
-            const float barHeight = 4.0f;
-            const float barX = padding + (safeWidth - barWidth) * 0.5f;
-            const float barY = modalRowY(2) - barHeight * 0.5f;
-
-            // Background bar (dim)
-            nvgBeginPath(args.vg);
-            nvgRoundedRect(args.vg, barX, barY, barWidth, barHeight, 2.0f);
-            nvgFillColor(args.vg, t.progressBg);
-            nvgFill(args.vg);
-
-            // Progress fill
-            if (progress > 0.001f) {
-                nvgBeginPath(args.vg);
-                nvgRoundedRect(args.vg, barX, barY, barWidth * progress, barHeight, 2.0f);
-                nvgFillColor(args.vg, t.progressFill);
-                nvgFill(args.vg);
-            }
-
-            nvgRestore(args.vg);
-            return;
-        }
-
-        // Clock acquisition gets its own stable screen. Only the MEAS CLK
-        // title blinks; the selected fit and edge progress remain stationary.
-        int selectedClockFit = module->getClockFitMode(envIndex);
-        bool measuringClock = module->mode == Evocation::EnvelopeMode::GESTURE
-            && selectedClockFit != static_cast<int>(Evocation::ClockFitMode::FREE)
-            && module->inputs[Evocation::CLOCK_INPUT].isConnected()
-            && !module->clockPeriodValid;
-        if (measuringClock && font) {
-            nvgFontFaceId(args.vg, font->handle);
-
-            std::string fitContext = string::f("ENV %d  FIT %s",
-                envIndex + 1,
-                Evocation::clockFitModeShortLabel(selectedClockFit));
-            drawModalText(args.vg, fitContext, 0, 10.f, t.dimText);
-
-            bool measurementFlashOn = std::fmod(
-                (float)system::getTime() * 2.5f, 1.f) < 0.52f;
-            if (measurementFlashOn) {
-                drawModalText(args.vg, "MEAS CLK", 1, 18.f, t.flashText);
-            }
-
-            int measuredEdges = clamp(
-                module->clockMeasurementEdges, 0, Evocation::CLOCK_EDGES_TO_LOCK);
-            std::string edgeProgress = string::f("EDGES %d/%d",
-                measuredEdges, Evocation::CLOCK_EDGES_TO_LOCK);
-            drawModalText(args.vg, edgeProgress, 2, 10.f, t.primaryText);
-
-            const float dotSpacing = 9.f;
-            const float dotsStartX = box.size.x * 0.5f
-                - dotSpacing * (Evocation::CLOCK_EDGES_TO_LOCK - 1) * 0.5f;
-            const float dotsY = std::min(modalRowY(2) + 11.f, box.size.y - 6.f);
-            for (int edge = 0; edge < Evocation::CLOCK_EDGES_TO_LOCK; ++edge) {
-                nvgBeginPath(args.vg);
-                nvgCircle(args.vg, dotsStartX + edge * dotSpacing, dotsY, 1.7f);
-                nvgFillColor(args.vg,
-                    edge < measuredEdges ? t.accentText : t.progressBg);
-                nvgFill(args.vg);
-            }
-
-            nvgRestore(args.vg);
-            return;
-        }
-
-        // Display last touched parameter if available
-        if (module->lastTouched.hasParam && module->lastTouched.timer > 0.f && font) {
-            nvgFontFaceId(args.vg, font->handle);
-
-            std::string nameStr = module->lastTouched.name;
-            std::string valueStr = module->lastTouched.value;
-            bool isLeadTrimmed = (valueStr == "LEAD TRIMMED");
-            bool isTailTrimmed = (valueStr == "TAIL TRIMMED");
-            bool isNoTrim = (nameStr.empty() && valueStr == "NO TRIM");
-
-            if (isLeadTrimmed || isTailTrimmed || isNoTrim) {
-                drawModalText(args.vg, "GESTURE", 0, 10.f, t.dimText);
-                if (isNoTrim) {
-                    drawModalText(args.vg, "NO TRIM", 1, 18.f, t.valueText);
-                } else {
-                    drawModalText(args.vg, isLeadTrimmed ? "LEAD" : "TAIL",
-                        1, 17.f, t.primaryText);
-                    drawModalText(args.vg, "TRIMMED", 2, 17.f, t.valueText);
-                }
-            } else {
-                // Every parameter notification uses the same fixed three-row
-                // grid: context, parameter, value. Parsing the stable ENV #
-                // prefix keeps multi-word names such as CLOCK FIT together.
-                std::string contextLine;
-                std::string parameterLine = nameStr;
-                if (nameStr.compare(0, 4, "ENV ") == 0) {
-                    size_t prefixEnd = nameStr.find(' ', 4);
-                    if (prefixEnd != std::string::npos) {
-                        contextLine = nameStr.substr(0, prefixEnd);
-                        parameterLine = nameStr.substr(prefixEnd + 1);
-                    }
-                }
-                drawModalText(args.vg, contextLine, 0, 11.f, t.dimText);
-                drawModalText(args.vg, parameterLine, 1, 15.f, t.primaryText);
-                drawModalText(args.vg, valueStr, 2, 16.f, t.valueText);
-            }
-        } else if (font) {
-            // Default display showing current envelope
-            bool hasEnv = module->hasRecordedEnvelope();
-
-            if (hasEnv && !module->envelope.empty()) {
-                // Draw envelope waveform on OLED
-                const float bottomPadding = 6.0f;
-                Rect graph = envelopeGraphRect();
-                const float graphX = graph.pos.x;
-                const float graphY = graph.pos.y;
-                const float graphWidth = graph.size.x;
-                const float graphHeight = graph.size.y;
-
-                // When looping, tint the active window without obscuring the
-                // recorded waveform or voltage grid.
-                if (module->mode == Evocation::EnvelopeMode::GESTURE
-                    && module->isLoopEnabled(envIndex)) {
-                    float startX = graphX + module->getLoopStartPoint(envIndex) * graphWidth;
-                    float endX = graphX + module->getLoopEndPoint(envIndex) * graphWidth;
-                    NVGcolor regionColor = t.accentText;
-                    regionColor.a = 0.075f;
-                    nvgBeginPath(args.vg);
-                    nvgRect(args.vg, startX, graphY, std::max(endX - startX, 0.f), graphHeight);
-                    nvgFillColor(args.vg, regionColor);
-                    nvgFill(args.vg);
-                }
-
-                // Draw grid lines
-                nvgStrokeColor(args.vg, t.gridCenter);
-                nvgStrokeWidth(args.vg, 0.5f);
-                // Horizontal center line (5V)
-                nvgBeginPath(args.vg);
-                nvgMoveTo(args.vg, graphX, graphY + graphHeight * 0.5f);
-                nvgLineTo(args.vg, graphX + graphWidth, graphY + graphHeight * 0.5f);
-                nvgStroke(args.vg);
-
-                // Draw 10V line (top) and 0V line (bottom)
-                nvgStrokeColor(args.vg, t.gridBounds);
-                nvgStrokeWidth(args.vg, 0.5f);
-                // 10V line at top
-                nvgBeginPath(args.vg);
-                nvgMoveTo(args.vg, graphX, graphY);
-                nvgLineTo(args.vg, graphX + graphWidth, graphY);
-                nvgStroke(args.vg);
-                // 0V line at bottom
-                nvgBeginPath(args.vg);
-                nvgMoveTo(args.vg, graphX, graphY + graphHeight);
-                nvgLineTo(args.vg, graphX + graphWidth, graphY + graphHeight);
-                nvgStroke(args.vg);
-
-                // Check if envelope is inverted
-                bool inverted = module->invertStates[envIndex];
-
-                // Draw envelope waveform
-                nvgStrokeColor(args.vg, t.waveform);
-                nvgStrokeWidth(args.vg, 0.9f);
-                nvgLineCap(args.vg, NVG_ROUND);
-                nvgLineJoin(args.vg, NVG_ROUND);
-
-                nvgBeginPath(args.vg);
-                bool first = true;
-                bool showingRecollectMemory = module->hasRecollectGesture();
-                if (showingRecollectMemory) {
-                    constexpr int displaySamples = 240;
-                    for (int sample = 0; sample < displaySamples; ++sample) {
-                        float phase = static_cast<float>(sample)
-                            / static_cast<float>(displaySamples - 1);
-                        float x = graphX + phase * graphWidth;
-                        float rawValue = module->recollectSelectedEnvelopeValue(phase);
-                        float displayValue = module->normalizeEnvelopeValueForDisplay(rawValue, envIndex);
-                        float yValue = inverted ? displayValue : (1.0f - displayValue);
-                        float y = graphY + yValue * graphHeight;
-
-                        if (first) {
-                            nvgMoveTo(args.vg, x, y);
-                            first = false;
-                        } else {
-                            nvgLineTo(args.vg, x, y);
-                        }
-                    }
-                } else {
-                    for (const auto& point : module->envelope) {
-                        float x = graphX + point.time * graphWidth;
-                        float displayValue = module->normalizeEnvelopeValueForDisplay(point.y, envIndex);
-                        float yValue = inverted ? displayValue : (1.0f - displayValue);
-                        float y = graphY + yValue * graphHeight;
-
-                        if (first) {
-                            nvgMoveTo(args.vg, x, y);
-                            first = false;
-                        } else {
-                            nvgLineTo(args.vg, x, y);
-                        }
-                    }
-                }
-                nvgStroke(args.vg);
-
-                // Draw envelope points as tiny bright dots
-                if (!showingRecollectMemory) {
-                    nvgFillColor(args.vg, t.envPoints);
-                    for (const auto& point : module->envelope) {
-                        float x = graphX + point.time * graphWidth;
-                        float displayValue = module->normalizeEnvelopeValueForDisplay(point.y, envIndex);
-                        float yValue = inverted ? displayValue : (1.0f - displayValue);
-                        float y = graphY + yValue * graphHeight;
-
-                        nvgBeginPath(args.vg);
-                        nvgCircle(args.vg, x, y, 0.8f);
-                        nvgFill(args.vg);
-                    }
-                }
-
-                // Draw per-voice playback scanlines (one shade per supported voice)
-                std::vector<int> activeVoices;
-                const int maxVoiceVisuals = Evocation::MAX_POLY_CHANNELS;
-                for (int voice = 0; voice < maxVoiceVisuals; ++voice) {
-                    if (module->isPlaybackActive(envIndex, voice)) {
-                        activeVoices.push_back(voice);
-                    }
-                }
-
-                for (size_t idx = 0; idx < activeVoices.size(); ++idx) {
-                    int voice = activeVoices[idx];
-                    float phase = clamp(module->getPlaybackPhase(envIndex, voice), 0.f, 1.f);
-                    float playheadX = graphX + phase * graphWidth;
-
-                    // Voices beyond the defined shades reuse the dimmest one
-                    // (they were previously zero-initialized, i.e. invisible)
-                    NVGcolor color = t.voiceColors[std::min(idx, (size_t)(OledThemePalette::NUM_VOICE_SHADES - 1))];
-                    nvgBeginPath(args.vg);
-                    nvgMoveTo(args.vg, playheadX, graphY);
-                    nvgLineTo(args.vg, playheadX, graphY + graphHeight);
-                    nvgStrokeColor(args.vg, color);
-                    nvgStrokeWidth(args.vg, 0.7f);
-                    nvgStroke(args.vg);
-                }
-
-                // Per-envelope loop boundaries. The vertical guides provide
-                // an easy click target, while the colored points show the
-                // exact waveform value at each boundary.
-                if (module->mode == Evocation::EnvelopeMode::GESTURE
-                    && module->isLoopEnabled(envIndex)) {
-                    auto drawLoopMarker = [&](float phase, NVGcolor markerColor) {
-                        float markerX = graphX + phase * graphWidth;
-                        float rawValue = module->hasRecollectGesture()
-                            ? module->recollectSelectedEnvelopeValue(phase)
-                            : module->interpolateEnvelope(phase);
-                        float displayValue = module->normalizeEnvelopeValueForDisplay(rawValue, envIndex);
-                        float yValue = inverted ? displayValue : (1.f - displayValue);
-                        float markerY = graphY + yValue * graphHeight;
-
-                        NVGcolor guideColor = markerColor;
-                        guideColor.a *= 0.58f;
-                        nvgBeginPath(args.vg);
-                        nvgMoveTo(args.vg, markerX, graphY);
-                        nvgLineTo(args.vg, markerX, graphY + graphHeight);
-                        nvgStrokeColor(args.vg, guideColor);
-                        nvgStrokeWidth(args.vg, 0.75f);
-                        nvgStroke(args.vg);
-
-                        nvgBeginPath(args.vg);
-                        nvgCircle(args.vg, markerX, markerY, 2.5f);
-                        nvgFillColor(args.vg, markerColor);
-                        nvgFill(args.vg);
-                        nvgStrokeColor(args.vg, nvgRGBA(12, 14, 16, 220));
-                        nvgStrokeWidth(args.vg, 0.65f);
-                        nvgStroke(args.vg);
-                    };
-
-                    drawLoopMarker(module->getLoopStartPoint(envIndex), t.accentText);
-                    drawLoopMarker(module->getLoopEndPoint(envIndex), t.flashText);
-                }
-
-                // Build the three top-row parameter values first, then place
-                // them at the centers of equal-width columns. Fitting each
-                // value to its own column keeps duration clear of speed.
-                std::string leftText;
-                std::string timeText;
-                std::string rightText;
-                if (module->mode == Evocation::EnvelopeMode::ADSR) {
-                    // ADSR mode: show stage duration (or level for sustain)
-                    leftText = string::f(envIndex == 2 ? "%.2f" : "%.1fs",
-                                         module->adsrStageValue(envIndex));
-                    timeText = string::f("%.1fs", module->getEnvelopeDuration());
-                    rightText = Evocation::adsrContourShortLabel(module->adsrStageContour(envIndex));
-                } else {
-                    int clockFit = module->getClockFitMode(envIndex);
-                    float speed = module->params[Evocation::SPEED_1_PARAM + envIndex].getValue();
-                    leftText = string::f("%.1fx", speed);
-                    if (clockFit != static_cast<int>(Evocation::ClockFitMode::FREE)) {
-                        timeText = Evocation::clockFitModeShortLabel(clockFit);
-                    } else {
-                        timeText = "FREE";
-                    }
-                    float phaseDeg = module->phaseOffsets[envIndex] * 360.0f;
-                    rightText = string::f("%03.0f°", phaseDeg);
-                }
-
-                nvgFontFaceId(args.vg, font->handle);
-
-                // The Gesture timing mode is also a direct touch control. A
-                // restrained OLED capsule makes its hit target apparent while
-                // preserving the flat screen treatment used elsewhere.
-                if (module->mode == Evocation::EnvelopeMode::GESTURE) {
-                    Rect timingControl = clockFitControlRect();
-                    constexpr float horizontalInset = 2.0f;
-                    constexpr float verticalInset = 2.0f;
-                    timingControl.pos = timingControl.pos.plus(Vec(horizontalInset, verticalInset));
-                    timingControl.size = timingControl.size.minus(Vec(horizontalInset * 2.f, verticalInset * 2.f));
-
-                    NVGcolor fillColor = t.accentText;
-                    fillColor.a *= 0.10f;
-                    NVGcolor outlineColor = t.accentText;
-                    outlineColor.a *= 0.72f;
-
-                    nvgBeginPath(args.vg);
-                    nvgRoundedRect(args.vg,
-                                   timingControl.pos.x, timingControl.pos.y,
-                                   timingControl.size.x, timingControl.size.y,
-                                   2.2f);
-                    nvgFillColor(args.vg, fillColor);
-                    nvgFill(args.vg);
-                    nvgStrokeColor(args.vg, outlineColor);
-                    nvgStrokeWidth(args.vg, 0.7f);
-                    nvgStroke(args.vg);
-                }
-
-                drawPerformanceValue(args.vg, leftText, 0, t.primaryText);
-                drawPerformanceValue(args.vg, timeText, 1, t.accentText);
-                drawPerformanceValue(args.vg, rightText, 2, t.primaryText);
-
-                // Draw envelope label at bottom center
-                nvgFontSize(args.vg, 12.f);
-                nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_BOTTOM);
-                nvgFillColor(args.vg, t.accentText);
-                std::string text;
-                if (module->mode == Evocation::EnvelopeMode::ADSR) {
-                    const char* stages[] = {"ATTACK", "DECAY", "SUSTAIN", "RELEASE"};
-                    text = stages[envIndex];
-                } else {
-                    text = string::f("ENV %d", envIndex + 1);
-                }
-                nvgText(args.vg, performanceColumnX(1), box.size.y - bottomPadding, text.c_str(), nullptr);
-
-                // Draw invert status at bottom left, aligned with the selected
-                // envelope/stage label below the 0 V line.
-                nvgFontSize(args.vg, 8.5f);
-                nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_BOTTOM);
-                nvgFillColor(args.vg, t.primaryText);
-                std::string invertText = inverted ? "INV" : "";
-                if (!invertText.empty()) {
-                    nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_BOTTOM);
-                    nvgText(args.vg, performanceColumnX(0), box.size.y - bottomPadding, invertText.c_str(), nullptr);
-                }
-
-                // Draw loop status at bottom right
-                nvgTextAlign(args.vg, NVG_ALIGN_CENTER | NVG_ALIGN_BOTTOM);
-                nvgFillColor(args.vg, t.primaryText);
-                std::string loopText = module->mode == Evocation::EnvelopeMode::GESTURE
-                    ? Evocation::loopModeShortLabel(module->getLoopMode(envIndex))
-                    : (module->isLoopEnabled(envIndex) ? "LOOP" : "");
-                if (!loopText.empty()) {
-                    nvgText(args.vg, performanceColumnX(2), box.size.y - bottomPadding, loopText.c_str(), nullptr);
-                }
-
-            } else {
-                // No envelope recorded
-                nvgFontFaceId(args.vg, font->handle);
-                if (module->mode == Evocation::EnvelopeMode::ADSR) {
-                    drawModalText(args.vg, "ADSR", 0, 11.f, t.dimText);
-                    drawModalText(args.vg, "READY", 1, 17.f, t.emptyText);
-                    drawModalText(args.vg, "TRIGGER TO PLAY", 2, 9.f, t.primaryText);
-                } else {
-                    drawModalText(args.vg, string::f("ENV %d", envIndex + 1),
-                        0, 11.f, t.dimText);
-                    drawModalText(args.vg, "EMPTY", 1, 17.f, t.emptyText);
-                    drawModalText(args.vg, "DRAW TO RECORD", 2, 9.f, t.primaryText);
-                }
-            }
-        }
-
-        nvgRestore(args.vg);
-    }
-};
-
-// The actual Chiaroscuro jewel — JewelLEDLarge, whose draw() lays down the
-// faceted body from res/leds/jewel_led_large.svg, then the lens shade, then the
-// lamp additively over the top. The facets are the whole look; a jewel without
-// that SVG is just a coloured disc.
-//
-// Two deviations from Chiaroscuro's use of it, both deliberate:
-//
-//  - 5 mm instead of its 8 mm default. Its draw() scales and centres the SVG
-//    against box.size, so the footprint is free to change.
-//  - ONE light instead of three. JewelLEDLarge::step() hardcodes a read of
-//    firstLightId, +1 and +2; left alone on a single-channel light it picks up
-//    the two lights that follow it in the enum, which here are the neighbouring
-//    envelopes' INVERT states — the lamp would change colour with lanes that
-//    have nothing to do with it.
-struct EvocationJewelStatusLight : JewelLEDLarge {
-    NVGcolor jewelColor = nvgRGB(255, 255, 255);
-
-    EvocationJewelStatusLight() {
-        box.size = mm2px(Vec(5.f, 5.f));
-        baseColors.clear();
-        addBaseColor(nvgRGB(255, 255, 255));
-    }
-
-    void step() override {
-        // ModuleLightWidget::step(), NOT JewelLEDLarge::step() — see above.
-        app::ModuleLightWidget::step();
-        if (module && firstLightId >= 0 && firstLightId < (int) module->lights.size()) {
-            const float b = clamp(module->lights[firstLightId].getBrightness(), 0.f, 1.f);
-            color = nvgRGBAf(jewelColor.r * b, jewelColor.g * b, jewelColor.b * b, b);
-        }
-    }
-};
-
-struct EvocationInvertStatusLight : EvocationJewelStatusLight {
-    EvocationInvertStatusLight() { jewelColor = nvgRGB(255, 140, 255); }
-};
-
-struct EvocationLoopStatusLight : EvocationJewelStatusLight {
-    EvocationLoopStatusLight() { jewelColor = nvgRGB(0, 255, 220); }
-};
-
-// Reuses the button's existing black seat ring to show the selected lane.
-// The button's own white lamp remains free to show envelope activity.
-struct EvocationLaneButton : ShapetakerWhiteMomentaryLight {
-    int lane = 0;
-
-    void draw(const DrawArgs& args) override {
-        ShapetakerWhiteMomentaryLight::draw(args);
-
-        auto* evocation = dynamic_cast<Evocation*>(module);
-        if (!evocation || lane < 0 || lane >= Evocation::NUM_ENVELOPES)
-            return;
-
-        const float cx = box.size.x * 0.5f;
-        const float cy = box.size.y * 0.5f;
-        const float minDim = std::min(box.size.x, box.size.y);
-        // Match drawPanelCircularSeat() so the state colors sit directly on
-        // the hardware's black ring instead of creating a larger orbit.
-        const float ringRadius = minDim * 0.48f * 1.01f;
-        const bool selected = evocation->currentEnvelopeIndex == lane;
-
-        nvgSave(args.vg);
-        nvgLineCap(args.vg, NVG_ROUND);
-
-        if (selected) {
-            const NVGcolor gold = nvgRGBA(255, 216, 110, 255);
-
-            // Keep the glow tight enough to remain inside the button's own
-            // footprint while preserving contrast over a bright activity lamp.
-            nvgGlobalCompositeOperation(args.vg, NVG_LIGHTER);
-            nvgBeginPath(args.vg);
-            nvgCircle(args.vg, cx, cy, ringRadius);
-            nvgStrokeColor(args.vg, nvgRGBA(255, 196, 72, 76));
-            nvgStrokeWidth(args.vg, 2.0f);
-            nvgStroke(args.vg);
-            nvgGlobalCompositeOperation(args.vg, NVG_SOURCE_OVER);
-
-            nvgBeginPath(args.vg);
-            nvgCircle(args.vg, cx, cy, ringRadius);
-            nvgStrokeColor(args.vg, gold);
-            nvgStrokeWidth(args.vg, 1.0f);
-            nvgStroke(args.vg);
-        }
-
-        nvgRestore(args.vg);
-    }
-};
+#include "evocation/panel_widgets.hpp"
 
 struct EvocationWidget : ModuleWidget {
     TouchStripWidget* touchStrip = nullptr;
@@ -5453,6 +3546,21 @@ struct EvocationWidget : ModuleWidget {
         }, [=] {
             evocation->switchToADSRMode();
         }));
+
+        menu->addChild(new MenuSeparator);
+        const char* triggerBehavior = evocation->getRestartActiveGestureLoops()
+            ? "Restart active loops" : "Keep active loops running";
+        menu->addChild(createSubmenuItem("Gesture trigger behavior", triggerBehavior,
+            [=](Menu* triggerMenu) {
+                triggerMenu->addChild(createCheckMenuItem(
+                    "Restart active loops", "",
+                    [=] { return evocation->getRestartActiveGestureLoops(); },
+                    [=] { evocation->setRestartActiveGestureLoops(true); }));
+                triggerMenu->addChild(createCheckMenuItem(
+                    "Keep active loops running", "",
+                    [=] { return !evocation->getRestartActiveGestureLoops(); },
+                    [=] { evocation->setRestartActiveGestureLoops(false); }));
+            }));
 
         menu->addChild(new MenuSeparator);
         menu->addChild(createSubmenuItem("Clock fit", "Per envelope",

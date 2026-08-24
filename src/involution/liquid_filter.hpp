@@ -1,6 +1,5 @@
 #pragma once
 #include "../plugin.hpp"
-#include "rack.hpp"
 #include <algorithm>
 
 /**
@@ -90,8 +89,12 @@ private:
         float lastV2 = 0.f;  // Lowpass output (read for the feedback tap)
         float lastHigh = 0.f;
 
-        float process(float input, float g, float k) {
-            float v1 = (ic1eq + g * (input - ic2eq)) / (1.f + g * (g + k));
+        // `gRecip` is 1 / (1 + g * (g + k)). g and k are fixed for the whole
+        // oversampled block, so the caller computes it once instead of the
+        // filter dividing three times per oversampled sample — twelve
+        // divisions per host sample, per stereo side, per voice.
+        float process(float input, float g, float k, float gRecip) {
+            float v1 = (ic1eq + g * (input - ic2eq)) * gRecip;
             float v2 = ic2eq + g * v1;
 
             ic1eq = 2.f * v1 - ic1eq + 1e-18f;
@@ -198,14 +201,20 @@ private:
         return rack::math::clamp(result, -SIGNAL_HEADROOM, SIGNAL_HEADROOM);
     }
 
-    float filterSaturateFast(float input, float driveMult) {
-        return shapetaker::dsp::OscillatorHelper::fastTanh(input * driveMult) / driveMult;
+    // Both take a precomputed reciprocal. fastTanh() is itself a division, so
+    // the hot path is division-bound; dividing by the drive multiplier on top
+    // of that doubled the cost of every saturation stage for no reason.
+    static inline float saturateSym(float input, float drive, float driveRecip) {
+        return shapetaker::dsp::OscillatorHelper::fastTanh(input * drive) * driveRecip;
     }
 
-    float saturateAsym(float input, float driveMult, float bias) {
-        float b = bias;
-        return (shapetaker::dsp::OscillatorHelper::fastTanh(input * driveMult + b)
-                - shapetaker::dsp::OscillatorHelper::fastTanh(b)) / driveMult;
+    // `biasTanh` is fastTanh(bias). The bias only changes with resonance, i.e.
+    // once per host sample, but this used to recompute its tanh on all eight
+    // inter-stage calls per host sample.
+    static inline float saturateAsym(float input, float drive, float driveRecip,
+                                     float bias, float biasTanh) {
+        return (shapetaker::dsp::OscillatorHelper::fastTanh(input * drive + bias)
+                - biasTanh) * driveRecip;
     }
 
     static inline float softLimitOut(float x) {
@@ -283,7 +292,6 @@ public:
 
         // Clamp parameters to safe ranges
         cutoff    = rack::math::clamp(cutoff,    1.f, oversampledRate * 0.45f);
-        resonance = rack::math::clamp(resonance, 0.1f, 10.f);
         drive     = rack::math::clamp(drive,     0.1f, 10.f);
         form      = rack::math::clamp(form, 0.f, 1.f);
         character = rack::math::clamp(character, 0.f, 1.75f);
@@ -306,7 +314,6 @@ public:
         osc = osc * osc * (3.f - 2.f * osc);
         feedbackAmount *= 1.f + osc * EXT_RESONANCE_BOOST;
         float liquidAmount   = res75;
-        float inputPush = signalEnvelope * signalEnvelope;
 
         // ====================================================================
         // DUAL-ENVELOPE CUTOFF BREATHING
@@ -319,8 +326,8 @@ public:
             float envCoeff = (envIn > signalEnvelope) ? envAttackCoeff : envReleaseCoeff;
             signalEnvelope += (1.f - envCoeff) * (envIn - signalEnvelope);
             signalEnvelope  = rack::math::clamp(signalEnvelope, 0.f, 1.f);
-            inputPush = signalEnvelope * signalEnvelope;
         }
+        float inputPush = signalEnvelope * signalEnvelope;
         float circuitDrive = rack::math::clamp(
             drive * (CHARACTER_DRIVE_BASE + resonanceNormalized * CHARACTER_DRIVE_RESONANCE)
                 * (1.f + inputPush * INPUT_DRIVE_SENS * character
@@ -393,6 +400,15 @@ public:
         float drivePreMult = rack::math::clamp(1.0f + feedbackAmount * SAT_DRIVE_PRE, 0.1f, SIGNAL_HEADROOM) / SIGNAL_HEADROOM;
         float driveInterMult = rack::math::clamp(1.0f + feedbackAmount * SAT_DRIVE_INTER, 0.1f, SIGNAL_HEADROOM) / SIGNAL_HEADROOM;
         float drivePostMult = rack::math::clamp(1.f + feedbackAmount * SAT_DRIVE_POST, 0.1f, SIGNAL_HEADROOM) / SIGNAL_HEADROOM;
+        // Everything below is fixed for the whole oversampled block. Computing
+        // it inside the loop meant four divisions each, per stereo side, per
+        // voice, every host sample.
+        float drivePreRecip = 1.f / drivePreMult;
+        float driveInterRecip = 1.f / driveInterMult;
+        float drivePostRecip = 1.f / drivePostMult;
+        float gRecip = 1.f / (1.f + g * (g + SVF_K));
+        float stageBias = STAGE_SAT_BIAS * resonanceNormalized;
+        float stageBiasTanh = shapetaker::dsp::OscillatorHelper::fastTanh(stageBias);
         
         float feedbackFocus = 1.f
             + (resonanceEnvelope * liquidAmount * LIQUID_BLOOM_GAIN
@@ -419,21 +435,20 @@ public:
             }
 
             // Post-injection saturation
-            x = filterSaturateFast(x, drivePreMult);
+            x = saturateSym(x, drivePreMult, drivePreRecip);
 
             // Cascade three critically-damped 2-pole stages (k=SVF_K).
-            x = stage1.process(x, g, SVF_K);
+            x = stage1.process(x, g, SVF_K, gRecip);
             float band = stage1.lastV1 * 1.35f;
             float high = stage1.lastHigh;
 
             // Inter-stage saturation: slight bias grows even harmonics with resonance.
-            float stageBias = STAGE_SAT_BIAS * resonanceNormalized;
-            x = saturateAsym(x, driveInterMult, stageBias);
+            x = saturateAsym(x, driveInterMult, driveInterRecip, stageBias, stageBiasTanh);
 
-            x = stage2.process(x, g, SVF_K);
-            x = saturateAsym(x, driveInterMult, stageBias);
+            x = stage2.process(x, g, SVF_K, gRecip);
+            x = saturateAsym(x, driveInterMult, driveInterRecip, stageBias, stageBiasTanh);
 
-            x = stage3.process(x, g, SVF_K);
+            x = stage3.process(x, g, SVF_K, gRecip);
             float low = x;
 
             // Store damped LP integrator state for feedback.
@@ -455,7 +470,7 @@ public:
             }
 
             // Post-cascade saturation
-            x = filterSaturateFast(x, drivePostMult);
+            x = saturateSym(x, drivePostMult, drivePostRecip);
 
             oversampledOutputs[i] = x;
         }

@@ -1,6 +1,9 @@
 # Shapetaker
 
 Shapetaker is a collection of modules for [VCV Rack 2](https://vcvrack.com/)
+focused on characterful oscillators and organic, hardware-inspired sound —
+vintage-styled panels, CRT-style displays, and DSP with deliberate analog
+imperfection baked in.
 
 ## Modules
 

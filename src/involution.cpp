@@ -115,7 +115,6 @@ struct Involution : Module {
     static constexpr float CV_NORMALIZED_SCALE = 0.1f;    // 10V -> 1.0
     static constexpr float LINK_SWITCH_THRESHOLD = 0.5f;
     static constexpr float LINK_PARAM_EPSILON = 1e-6f;
-    static constexpr float CUTOFF_CURVE_EXP    = 1.5f;    // x^1.5 knob shaping — tighter near cutoff
     static constexpr float CUTOFF_HZ_BASE      = 20.f;    // lowest cutoff frequency in Hz
     static constexpr float CUTOFF_HZ_OCTAVES   = 10.f;    // number of octaves across knob travel
     static constexpr float CHAOS_CUTOFF_RANGE  = 0.15f;   // ±normalized range for chaos LFO on cutoff
@@ -156,7 +155,7 @@ struct Involution : Module {
     float effectiveCutoffA = 1.0f;
     float effectiveCutoffB = 1.0f;
     float coupleAmount = 0.f;
-    float modAmount    = 0.f;
+    float modAmount    = 0.f;   // CV-aware chaos depth; the visualizer reads it
     float formAmount = 0.f;
     float spreadAmount = 0.f;
     int routingMode = ROUTING_PARALLEL;
@@ -386,23 +385,6 @@ struct Involution : Module {
             case CHARACTER_STILL: return 0.f;
             case CHARACTER_VOLATILE: return 1.65f;
             default: return 1.f;
-        }
-    }
-
-    const char* getRoutingShortLabel() const {
-        switch (routingMode) {
-            case ROUTING_SERIAL_A_B: return "A>B";
-            case ROUTING_SERIAL_B_A: return "B>A";
-            case ROUTING_MID_SIDE: return "M/S";
-            default: return "PAR";
-        }
-    }
-
-    const char* getCharacterShortLabel() const {
-        switch (characterMode) {
-            case CHARACTER_STILL: return "STILL";
-            case CHARACTER_VOLATILE: return "VOLT";
-            default: return "LIQ";
         }
     }
 

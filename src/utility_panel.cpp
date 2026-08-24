@@ -91,10 +91,7 @@ struct UtilityPanelResizeHandle : widget::OpaqueWidget {
     void onDragEnd(const event::DragEnd& e) override;
 };
 
-struct UtilityPanelWidget : ModuleWidget {
-    static constexpr float BG_TEXTURE_ASPECT = 2048.f / 3238.f;
-    static constexpr float BG_OFFSET_OPACITY = 0.35f;
-    static constexpr int BG_DARKEN_ALPHA = 18;
+struct UtilityPanelWidget : ShapetakerModuleWidget {
     static constexpr int AUTO_FIT_PLACEMENT_FRAMES = 24;
 
     int autoFitPlacementFrames = AUTO_FIT_PLACEMENT_FRAMES;
@@ -155,14 +152,6 @@ struct UtilityPanelWidget : ModuleWidget {
             }
         }
         return true;
-    }
-
-    bool resizeByDelta(float deltaX, bool dragRightEdge) {
-        const float currentWidth = box.size.x > 0.f ? box.size.x : UtilityPanel::DEFAULT_WIDTH_HP * RACK_GRID_WIDTH;
-        const float proposedWidth = currentWidth + (dragRightEdge ? deltaX : -deltaX);
-        const int targetHp = clamp(static_cast<int>(std::round(proposedWidth / RACK_GRID_WIDTH)),
-            UtilityPanel::MIN_WIDTH_HP, UtilityPanel::MAX_WIDTH_HP);
-        return applyPanelWidthHp(targetHp, !dragRightEdge, true);
     }
 
     bool resizeFromDrag(int startHp, float deltaX, bool dragRightEdge) {
@@ -260,61 +249,14 @@ struct UtilityPanelWidget : ModuleWidget {
             return;
         }
 
-        const bool fitted = fitToSurroundingGap();
         autoFitPlacementFrames--;
-        if (fitted) {
+        if (fitToSurroundingGap())
             autoFitPlacementFrames = 0;
-            return;
-        }
-
     }
 
     void step() override {
         ModuleWidget::step();
         autoFitAfterPlacement();
-    }
-
-    void draw(const DrawArgs& args) override {
-        std::shared_ptr<Image> bg = panelBackgroundImage();
-        if (bg) {
-            constexpr float inset = 2.0f;
-            constexpr float textureAspect = BG_TEXTURE_ASPECT;
-            float tileH = box.size.y + inset * 2.f;
-            float tileW = tileH * textureAspect;
-            float x = -inset;
-            float y = -inset;
-
-            nvgSave(args.vg);
-
-            nvgBeginPath(args.vg);
-            nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
-            NVGpaint paintA = nvgImagePattern(args.vg, x, y, tileW, tileH, 0.f, bg->handle, 1.0f);
-            nvgFillPaint(args.vg, paintA);
-            nvgFill(args.vg);
-
-            nvgBeginPath(args.vg);
-            nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
-            NVGpaint paintB = nvgImagePattern(args.vg, x + tileW * 0.5f, y, tileW, tileH, 0.f, bg->handle, BG_OFFSET_OPACITY);
-            nvgFillPaint(args.vg, paintB);
-            nvgFill(args.vg);
-
-            nvgBeginPath(args.vg);
-            nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
-            nvgFillColor(args.vg, nvgRGBA(0, 0, 0, BG_DARKEN_ALPHA));
-            nvgFill(args.vg);
-
-            nvgRestore(args.vg);
-        }
-
-        ModuleWidget::draw(args);
-
-        constexpr float frame = 1.0f;
-        nvgBeginPath(args.vg);
-        nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
-        nvgRect(args.vg, frame, frame, box.size.x - 2.f * frame, box.size.y - 2.f * frame);
-        nvgPathWinding(args.vg, NVG_HOLE);
-        nvgFillColor(args.vg, nvgRGB(0, 0, 0));
-        nvgFill(args.vg);
     }
 
     void onDoubleClick(const event::DoubleClick& e) override {

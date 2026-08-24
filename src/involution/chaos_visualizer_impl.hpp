@@ -243,7 +243,11 @@ inline void ChaosVisualizer::step() {
                 * signalGate * fullFieldMotion * characterMotion * deltaTime;
         }
 
-        visualOrbitSmoother.process(module->params[Involution::MOD_PARAM].getValue(), deltaTime);
+        // modAmount, not the raw knob: every other quantity on this screen
+        // (coupleAmount, formAmount, spreadAmount) is the CV-aware value, so
+        // reading the param directly made the chaos orbit the one visual that
+        // ignored its CV input.
+        visualOrbitSmoother.process(module->modAmount, deltaTime);
         visualTideSmoother.process(module->params[Involution::SHIMMER_PARAM].getValue(), deltaTime);
 
         float smoothedCutoffA = visualCutoffASmoother.process(module->effectiveCutoffA, deltaTime);

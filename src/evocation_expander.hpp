@@ -22,6 +22,12 @@ struct EvocationToRecollectMessage {
     // has to go back to whichever memory received the take it is trimming.
     std::uint32_t gestureIsNewTake = 0;
     std::uint32_t hasGesture = 0;
+    // Whether the parent is in ADSR mode, which is NOT the same question as
+    // hasGesture == 0. Recollect is inert in ADSR — it neither captures nor
+    // feeds playback — and it dims its screen to say so. hasGesture is also 0
+    // in Gesture mode before anything has been recorded, which is a perfectly
+    // live state, so the two cannot share a flag.
+    std::uint32_t parentInAdsrMode = 0;
     std::uint32_t oledTheme = 0;
     std::uint32_t playbackChannels = 1;
     float duration = 2.f;

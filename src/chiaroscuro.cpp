@@ -1,6 +1,5 @@
 #include "plugin.hpp"
 #include <cmath>
-#include <array>
 
 struct Chiaroscuro : Module {
     enum ParamIds {
@@ -14,6 +13,9 @@ struct Chiaroscuro : Module {
         MIX_ATT_PARAM,
         LINK_PARAM,
         RESPONSE_PARAM,    // Linear/Exponential response switch
+        // Appended, never inserted: params are saved by index.
+        CONTRAST_PARAM,    // signal level -> distortion depth, bipolar
+        TILT_PARAM,        // distortion depth split across L/R, bipolar
         NUM_PARAMS
     };
 
@@ -26,6 +28,8 @@ struct Chiaroscuro : Module {
         DIST_CV_INPUT,
         DRIVE_CV_INPUT,
         MIX_CV_INPUT,
+        CONTRAST_CV_INPUT,
+        TILT_CV_INPUT,
         NUM_INPUTS
     };
 
@@ -54,6 +58,11 @@ struct Chiaroscuro : Module {
     static constexpr float DEFAULT_SAMPLE_RATE = 44100.f;
     static constexpr float NOMINAL_LEVEL = 5.f;          // Reference voltage used for distortion normalization
     static constexpr float CV_TO_UNIT_SCALE = 0.1f;      // 10V -> 1.0
+    // Bipolar controls span 2.0 units, not 1.0, so a 10 V-wide source has to
+    // move twice as far to cover them. At this scale either standard source
+    // sweeps the whole control: a 0-10 V envelope from a knob parked at -1,
+    // or a +/-5 V LFO from a centred one.
+    static constexpr float BIPOLAR_CV_TO_UNIT_SCALE = 0.2f;   // +/-5V -> +/-1.0
     static constexpr float SIDECHAIN_MIN_WET_MIX = 0.8f;
     static constexpr float SIDECHAIN_DUCK_DRIVE = 0.7f;
     static constexpr float RATE_THRESHOLD_HZ10 = 6.28f;  // 2*pi*10Hz
@@ -133,6 +142,25 @@ struct Chiaroscuro : Module {
     static constexpr float MAKEUP_ACTIVE_THRESHOLD = 1e-3f;
     static constexpr float DISTORTION_BYPASS_THRESHOLD = 1e-4f;
     static constexpr float DISTORTION_ONSET_RANGE = 0.08f;
+    // Below this the wet path contributes less than a thousandth of the output,
+    // so the whole distortion chain is skipped. Worth a threshold rather than
+    // an exact ==0 test because MIX can be driven by CV.
+    static constexpr float MIX_BYPASS_THRESHOLD = 1e-3f;
+    // How far a full sidechain closes the VCA in Duck Level mode. Short of
+    // silence so a hot sidechain thins the signal rather than gating it.
+    static constexpr float SIDECHAIN_DUCK_LEVEL_DEPTH = 0.90f;
+    // CONTRAST pivots on the voice's own level against half nominal, so a
+    // signal sitting at 2.5 V peak is the neutral point: louder than that and
+    // a positive CONTRAST adds dirt, quieter and it takes dirt away.
+    static constexpr float CONTRAST_FULL_LEVEL_V = NOMINAL_LEVEL;
+    // How far CONTRAST can push the depth either side of the DIST knob.
+    static constexpr float CONTRAST_RANGE = 1.f;
+    // How far TILT can pull the two sides apart, in DIST units.
+    static constexpr float TILT_RANGE = 0.5f;
+    // The jewels only have to look right, not be sample-accurate. Everything
+    // expensive about them (a powf, a sqrtf, a per-voice scan, the theme
+    // lookup) runs on this divider instead of every sample.
+    static constexpr int LIGHT_UPDATE_DIVISION = 64;
     static constexpr int MIN_OVERSAMPLE_FACTOR = 1;
     static constexpr int MAX_OVERSAMPLE_FACTOR = 8;
     static constexpr int DEFAULT_OVERSAMPLE_FACTOR = 4;
@@ -143,8 +171,9 @@ struct Chiaroscuro : Module {
 
     enum SidechainMode {
         SIDECHAIN_ENHANCEMENT = 0,
-        SIDECHAIN_DUCKING = 1,
-        SIDECHAIN_DIRECT = 2
+        SIDECHAIN_DUCKING = 1,   // ducks the distortion
+        SIDECHAIN_DIRECT = 2,
+        SIDECHAIN_DUCK_LEVEL = 3 // ducks the VCA, the way a sidechain usually does
     };
 
     struct OversamplerSet {
@@ -208,29 +237,29 @@ struct Chiaroscuro : Module {
 
     shapetaker::PolyphonicProcessor polyProcessor;
     shapetaker::SidechainDetector detector;
-    dsp::ExponentialSlewLimiter distortion_slew;
+    dsp::ExponentialSlewLimiter distortionSlew;
 
     // Smoothed values for LED display (prevents audio-rate flickering)
-    float smoothed_distortion_display = 0.0f;
-    float smoothed_drive_display = 0.0f;
-    float smoothed_mix_display = 0.0f;
-    float smoothed_gain_led = 0.0f;
-    float smoothed_gain_boost = 0.0f;   // Above-unity VCA gain, drives the jewel's white shift
+    float smoothedDistDisplay = 0.0f;
+    float smoothedDriveDisplay = 0.0f;
+    float smoothedMixDisplay = 0.0f;
+    float smoothedGainLed = 0.0f;
+    float smoothedGainBoost = 0.0f;   // Above-unity VCA gain, drives the jewel's white shift
     int currentDistortionType = 0;
 
     // Audio-rate smoothing for control CVs
-    float smoothed_drive = 0.0f;
-    float smoothed_mix = 0.0f;
-    float smoothed_type = 0.0f;
+    float smoothedDrive = 0.0f;
+    float smoothedMix = 0.0f;
+    float smoothedType = 0.0f;
     bool smoothersInitialized = false;
     bool typeTransitionInitialized = false;
     float typeTransition = 1.0f;
     int oldDistortionType = 0;
 
     // Rate-of-change tracking for adaptive smoothing
-    float prev_distortion = 0.0f;
-    float prev_drive = 0.0f;
-    float prev_mix = 0.0f;
+    float prevDistDisplay = 0.0f;
+    float prevDriveDisplay = 0.0f;
+    float prevMixDisplay = 0.0f;
 
     // Cached smoothing coefficients (updated on sample-rate changes)
     float displaySmoothFast = 0.0f;
@@ -245,7 +274,6 @@ struct Chiaroscuro : Module {
     float aggressionAttackCoeff = 0.0f;
     float aggressionReleaseCoeff = 0.0f;
     float typeTransitionStep = 0.0f;
-    float gainLedSmoothCoeff = 0.0f;
     float controlMotionScale = 0.0f;
     float controlMotionDecay = 0.0f;
 
@@ -258,10 +286,12 @@ struct Chiaroscuro : Module {
     int oversampleFactor = DEFAULT_OVERSAMPLE_FACTOR;
     float currentSampleRate = DEFAULT_SAMPLE_RATE;
     int gainJewelTheme = shapetaker::ui::ThemeManager::DisplayTheme::PHOSPHOR;
-    mutable bool useSharedGainJewelTheme = true;
-    mutable int sharedGainJewelThemeRevisionSeen = 0;
+    bool useSharedGainJewelTheme = true;
+    int sharedGainJewelThemeRevisionSeen = 0;
 
     bool oversampleBypass = true;
+    bool wetPathWasBypassed = true;
+    rack::dsp::ClockDivider lightDivider;
 
     Chiaroscuro() {
         config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
@@ -277,6 +307,8 @@ struct Chiaroscuro : Module {
         shapetaker::ParameterHelper::configAttenuverter(this, MIX_ATT_PARAM, "mix cv");
         shapetaker::ParameterHelper::configToggle(this, LINK_PARAM, "link L/R channels");
         shapetaker::ParameterHelper::configToggle(this, RESPONSE_PARAM, "vca resp: lin/exp", true);
+        configParam(CONTRAST_PARAM, -1.f, 1.f, 0.f, "contrast (quiet<>loud dirt)", "%", 0.f, 100.f);
+        configParam(TILT_PARAM, -1.f, 1.f, 0.f, "stereo tilt (L<>R dirt)", "%", 0.f, 100.f);
         shapetaker::ParameterHelper::configAudioInput(this, AUDIO_L_INPUT, "L");
         shapetaker::ParameterHelper::configAudioInput(this, AUDIO_R_INPUT, "R");
         shapetaker::ParameterHelper::configCVInput(this, VCA_CV_INPUT, "vca cv");
@@ -285,6 +317,8 @@ struct Chiaroscuro : Module {
         shapetaker::ParameterHelper::configCVInput(this, DIST_CV_INPUT, "dist amt");
         shapetaker::ParameterHelper::configCVInput(this, DRIVE_CV_INPUT, "drive amt");
         shapetaker::ParameterHelper::configCVInput(this, MIX_CV_INPUT, "mix control");
+        shapetaker::ParameterHelper::configCVInput(this, CONTRAST_CV_INPUT, "contrast");
+        shapetaker::ParameterHelper::configCVInput(this, TILT_CV_INPUT, "stereo tilt");
         
         shapetaker::ParameterHelper::configAudioOutput(this, AUDIO_L_OUTPUT, "L");
         shapetaker::ParameterHelper::configAudioOutput(this, AUDIO_R_OUTPUT, "R");
@@ -292,8 +326,9 @@ struct Chiaroscuro : Module {
         configBypass(AUDIO_L_INPUT, AUDIO_L_OUTPUT);
         configBypass(AUDIO_R_INPUT, AUDIO_R_OUTPUT);
         // Initialize distortion smoothing - fast enough to be responsive but slow enough to avoid clicks
-        distortion_slew.setRiseFall(DIST_SLEW_HZ, DIST_SLEW_HZ);
+        distortionSlew.setRiseFall(DIST_SLEW_HZ, DIST_SLEW_HZ);
 
+        lightDivider.setDivision(LIGHT_UPDATE_DIVISION);
         currentSampleRate = APP->engine->getSampleRate();
         detector.setTiming(SIDECHAIN_ATTACK_MS, SIDECHAIN_RELEASE_MS, currentSampleRate);
         updateSmoothingCoeffs();
@@ -313,6 +348,13 @@ struct Chiaroscuro : Module {
     void onReset() override {
         Module::onReset();
         seedDistortionEngines();
+        // seedDistortionEngines() only reseeds the dither, and
+        // resetLevelTracking() only clears the oversamplers, so without this
+        // the engines carried their carrier phase, tube sag, DC-blocker and
+        // ADAA history straight through an Initialize.
+        for (VoiceState& vs : voiceState)
+            vs.resetDistortion();
+        detector.reset();
         resetLevelTracking();
         resetSmoothers();
     }
@@ -338,27 +380,28 @@ struct Chiaroscuro : Module {
             vs.aggressionEnv = 0.0f;
             vs.wasDistortionBypassed = true;
         }
+        wetPathWasBypassed = true;
     }
 
     void resetSmoothers() {
         smoothersInitialized = false;
-        smoothed_drive = 0.0f;
-        smoothed_mix = 0.0f;
-        smoothed_type = 0.0f;
-        smoothed_gain_led = 0.0f;
-        smoothed_gain_boost = 0.0f;
+        smoothedDrive = 0.0f;
+        smoothedMix = 0.0f;
+        smoothedType = 0.0f;
+        smoothedGainLed = 0.0f;
+        smoothedGainBoost = 0.0f;
         for (VoiceState& vs : voiceState) {
             vs.smoothedVcaGain = 0.0f;
         }
         typeTransitionInitialized = false;
         typeTransition = 1.0f;
-        distortion_slew.reset();
-        smoothed_distortion_display = 0.0f;
-        smoothed_drive_display = 0.0f;
-        smoothed_mix_display = 0.0f;
-        prev_distortion = 0.0f;
-        prev_drive = 0.0f;
-        prev_mix = 0.0f;
+        distortionSlew.reset();
+        smoothedDistDisplay = 0.0f;
+        smoothedDriveDisplay = 0.0f;
+        smoothedMixDisplay = 0.0f;
+        prevDistDisplay = 0.0f;
+        prevDriveDisplay = 0.0f;
+        prevMixDisplay = 0.0f;
         prevDistortionOnset = 0.0f;
         controlMotion = 0.0f;
     }
@@ -380,7 +423,6 @@ struct Chiaroscuro : Module {
         aggressionAttackCoeff = 1.0f - expf(-1.0f / (AGGRESSION_ATTACK_MS * 0.001f * currentSampleRate));
         aggressionReleaseCoeff = 1.0f - expf(-1.0f / (AGGRESSION_RELEASE_MS * 0.001f * currentSampleRate));
         typeTransitionStep = sampleTime / (TYPE_TRANSITION_MS * 0.001f);
-        gainLedSmoothCoeff = coeffForHz(GAIN_LED_RESPONSE_HZ);
         controlMotionScale = CONTROL_MOTION_TIME_S * currentSampleRate;
         controlMotionDecay = 1.0f / (CONTROL_MOTION_HOLD_S * currentSampleRate);
     }
@@ -431,7 +473,12 @@ struct Chiaroscuro : Module {
 
     void dataFromJson(json_t* rootJ) override {
         if (json_t* j = json_object_get(rootJ, "sidechainMode"))
-            sidechainMode = rack::math::clamp((int)json_integer_value(j), SIDECHAIN_ENHANCEMENT, SIDECHAIN_DIRECT);
+            // Upper bound is DUCK_LEVEL, not DIRECT. It was DIRECT, which is 2
+            // while SIDECHAIN_DUCK_LEVEL is 3, so every patch saved with "Duck
+            // Level (classic)" silently reloaded as "Direct Control" — a mode
+            // that drives DIST from the sidechain instead of ducking the VCA.
+            // Keep this bound on the last enumerator whenever a mode is added.
+            sidechainMode = rack::math::clamp((int)json_integer_value(j), (int)SIDECHAIN_ENHANCEMENT, (int)SIDECHAIN_DUCK_LEVEL);
         if (json_t* j = json_object_get(rootJ, "oversampleFactor"))
             setOversampleFactor((int)json_integer_value(j));
         if (json_t* j = json_object_get(rootJ, "gainJewelTheme"))
@@ -454,7 +501,7 @@ struct Chiaroscuro : Module {
             shapetaker::ui::ThemeManager::DisplayTheme::getSharedThemeRevision();
     }
 
-    int getEffectiveGainJewelTheme() const {
+    int getEffectiveGainJewelTheme() {
         using DisplayTheme = shapetaker::ui::ThemeManager::DisplayTheme;
         int revision = DisplayTheme::getSharedThemeRevision();
         if (sharedGainJewelThemeRevisionSeen != revision) {
@@ -472,6 +519,10 @@ struct Chiaroscuro : Module {
 
     static inline float normalizeCV10V(float cv) {
         return cv * CV_TO_UNIT_SCALE;
+    }
+
+    static inline float normalizeBipolarCV(float cv) {
+        return cv * BIPOLAR_CV_TO_UNIT_SCALE;
     }
 
     static inline float smoothstepUnit(float v) {
@@ -511,11 +562,21 @@ struct Chiaroscuro : Module {
         }
     }
 
+    // Hand the outgoing type its own copy of the engine *and* of the
+    // oversampler, so it can keep running while it is crossfaded out.
+    //
+    // Resetting the outgoing oversampler here used to punch a hole in the
+    // output at every TYPE change: the crossfade starts at zero, meaning the
+    // outgoing path is the whole signal at that instant — and its decimator
+    // had just been zeroed, so the first OVERSAMPLE * QUALITY taps rang up
+    // from silence. Both paths were muted at once and no crossfade could hide
+    // it. The incoming path is still reset, because it is faded in from zero
+    // weight and its start-up is masked.
     void copyActiveEnginesToOld() {
         for (VoiceState& vs : voiceState) {
             for (ChannelState* cs : {&vs.left, &vs.right}) {
                 cs->engineOld = cs->engine;
-                cs->oversamplerOld.reset();
+                cs->oversamplerOld = cs->oversampler;
             }
         }
     }
@@ -561,362 +622,438 @@ struct Chiaroscuro : Module {
         return clampUnit(value);
     }
 
-    void process(const ProcessArgs& args) override {
-        // Update polyphonic channel count and set outputs (use max of L/R for full stereo poly)
-        int channels = polyProcessor.updateChannels(
-            {inputs[AUDIO_L_INPUT], inputs[AUDIO_R_INPUT]},
-            {outputs[AUDIO_L_OUTPUT], outputs[AUDIO_R_OUTPUT]});
-        
-        // Link switch state
-        bool linked = params[LINK_PARAM].getValue() > SWITCH_ON_THRESHOLD;
-        
-        // Sidechain processing (shared across all voices)
-        float sidechain = inputs[SIDECHAIN_INPUT].isConnected() ?
-            inputs[SIDECHAIN_INPUT].getVoltage() : 0.0f;
-        sidechain = clampUnit(fabsf(sidechain) * CV_TO_UNIT_SCALE);
-        
-        float sc_env = detector.process(sidechain);
+    // Everything that is shared by every voice and every stereo side for this
+    // sample. Built once per process() call, then handed down by reference —
+    // it used to be two dozen loose locals threaded through a lambda.
+    struct Controls {
+        float distBase   = 0.f;   // DIST after CV, sidechain mode and slew
+        float drive      = 0.f;   // DRIVE after CV and sidechain mode
+        float mix        = 0.f;   // MIX after CV and sidechain mode
+        float contrast   = 0.f;   // -1 = quiet gets dirty .. +1 = loud gets dirty
+        float tilt       = 0.f;   // -1 = left dirtier .. +1 = right dirtier
+        float duck       = 1.f;   // sidechain gain reduction (1 = none)
+        float typeBlend  = 1.f;   // 0 = outgoing type only, 1 = incoming only
+        bool  mixOpen    = false; // MIX far enough up for the wet path to matter
+        shapetaker::DistortionEngine::Type type =
+            shapetaker::DistortionEngine::HARD_CLIP;
+        shapetaker::DistortionEngine::Type previousType =
+            shapetaker::DistortionEngine::HARD_CLIP;
+    };
 
-        // Global parameters (shared across all voices)
-        // Drive parameter with CV (smoothed to avoid zippering)
+    // Everything downstream of the distortion depth. CONTRAST varies that depth
+    // per voice and TILT splits it across the two sides, so this is derived
+    // once per stereo side rather than once per sample.
+    struct WetMix {
+        float distAmount   = 0.f;
+        float distOnset    = 0.f;
+        float drivePreGain = 1.f;
+        float makeupAmount = 0.f;
+        float mixMakeup    = 1.f;
+        bool  active       = false;
+    };
+
+    WetMix deriveWetMix(const Controls& c, float distAmount) const {
+        WetMix w;
+        w.distAmount = clamp(distAmount, UNIT_MIN, UNIT_MAX);
+        w.distOnset = smoothstepUnit(w.distAmount / DISTORTION_ONSET_RANGE);
+        w.drivePreGain = 1.0f + smoothstepUnit(c.drive) * w.distAmount * DRIVE_PRE_GAIN_SCALE;
+        // Makeup engages with distortion presence, NOT with the mix knob, so
+        // the wet path is normalized to the clean loudness *before* the wet/dry
+        // blend and sweeping mix becomes an equal-loudness crossfade. When this
+        // scaled with mix, the un-normalized wet — which carries the
+        // distortion's large small-signal gain at low VCA settings — dominated
+        // intermediate mix positions and the level jumped up dramatically as
+        // mix was raised.
+        w.makeupAmount = w.distOnset;
+        w.mixMakeup = 1.0f + c.mix * MIX_MAKEUP_SCALE * w.distOnset;
+        w.active = c.mixOpen && w.distAmount > DISTORTION_BYPASS_THRESHOLD;
+        return w;
+    }
+
+    // Reads the three continuous controls and the type selector, applies CV,
+    // and runs the anti-zipper smoothers. Returns the rounded type index.
+    int updateControlSmoothers(float& drive, float& mix) {
         float driveTarget = getModulatedUnitParam(DRIVE_PARAM, DRIVE_CV_INPUT, DRIVE_ATT_PARAM);
-
-        // Mix parameter with CV (smoothed to avoid zippering)
         float mixTarget = getModulatedUnitParam(MIX_PARAM, MIX_CV_INPUT, MIX_ATT_PARAM);
-        
-        // Distortion type with CV (light smoothing to prevent chatter)
+
         float typeTarget = params[TYPE_PARAM].getValue();
-        if (inputs[TYPE_CV_INPUT].isConnected()) {
-            float cv = normalizeCV10V(inputs[TYPE_CV_INPUT].getVoltage());
-            typeTarget = params[TYPE_PARAM].getValue() + cv * TYPE_CV_SPAN;
-        }
+        if (inputs[TYPE_CV_INPUT].isConnected())
+            typeTarget += normalizeCV10V(inputs[TYPE_CV_INPUT].getVoltage()) * TYPE_CV_SPAN;
         typeTarget = clamp(typeTarget, UNIT_MIN, static_cast<float>(MAX_DISTORTION_TYPE_INDEX));
 
-        bool initializeVoiceSmoothers = !smoothersInitialized;
         if (!smoothersInitialized) {
-            smoothed_drive = driveTarget;
-            smoothed_mix = mixTarget;
-            smoothed_type = typeTarget;
+            smoothedDrive = driveTarget;
+            smoothedMix = mixTarget;
+            smoothedType = typeTarget;
             smoothersInitialized = true;
         } else {
-            smoothed_drive += controlSmoothCoeff * (driveTarget - smoothed_drive);
-            smoothed_mix += controlSmoothCoeff * (mixTarget - smoothed_mix);
-            smoothed_type += typeSmoothCoeff * (typeTarget - smoothed_type);
+            smoothedDrive += controlSmoothCoeff * (driveTarget - smoothedDrive);
+            smoothedMix += controlSmoothCoeff * (mixTarget - smoothedMix);
+            smoothedType += typeSmoothCoeff * (typeTarget - smoothedType);
         }
 
-        float drive = clampUnit(smoothed_drive);
-        float mix = clampUnit(smoothed_mix);
-        int distortion_type = clamp((int)std::round(smoothed_type), 0, MAX_DISTORTION_TYPE_INDEX);
+        drive = clampUnit(smoothedDrive);
+        mix = clampUnit(smoothedMix);
+        return clamp((int)std::round(smoothedType), 0, MAX_DISTORTION_TYPE_INDEX);
+    }
+
+    // Starts a 12 ms crossfade when the selected type changes, so switching by
+    // hand or under CV never steps the waveform.
+    void beginTypeTransitionIfNeeded(int type) {
         if (!typeTransitionInitialized) {
-            currentDistortionType = distortion_type;
-            oldDistortionType = distortion_type;
+            currentDistortionType = type;
+            oldDistortionType = type;
             typeTransition = 1.0f;
             typeTransitionInitialized = true;
-        } else if (distortion_type != currentDistortionType) {
-            oldDistortionType = currentDistortionType;
-            copyActiveEnginesToOld();
-            currentDistortionType = distortion_type;
-            resetActiveDistortionEngines();
-            typeTransition = 0.0f;
+            return;
+        }
+        if (type == currentDistortionType)
+            return;
+        oldDistortionType = currentDistortionType;
+        copyActiveEnginesToOld();
+        currentDistortionType = type;
+        resetActiveDistortionEngines();
+        typeTransition = 0.0f;
+    }
+
+    // The three sidechain behaviours. Only reached while SIDECHAIN is patched;
+    // otherwise the knobs act directly.
+    void applySidechainMode(float envelope, float distKnob, float driveIn, float mixIn,
+                            float& distOut, float& driveOut, float& mixOut,
+                            float& duckOut) const {
+        duckOut = 1.0f;
+        switch (sidechainMode) {
+            case SIDECHAIN_ENHANCEMENT:
+                // Knob positions become the maxima the sidechain can reach.
+                distOut = distKnob * envelope;
+                driveOut = driveIn * envelope;
+                mixOut = fmaxf(mixIn, SIDECHAIN_MIN_WET_MIX);
+                break;
+            case SIDECHAIN_DUCKING:
+                distOut = distKnob * (1.0f - envelope);
+                driveOut = driveIn * (1.0f - envelope * SIDECHAIN_DUCK_DRIVE);
+                mixOut = mixIn;
+                break;
+            case SIDECHAIN_DIRECT:
+                distOut = envelope;
+                driveOut = driveIn;
+                mixOut = mixIn;
+                break;
+            case SIDECHAIN_DUCK_LEVEL:
+                // The plain thing a sidechain usually does: turn the level
+                // down. Applied to the VCA gain, so it also backs off how hard
+                // the signal hits the distortion — exactly what a VCA in front
+                // of a dirt box would do.
+                distOut = distKnob;
+                driveOut = driveIn;
+                mixOut = mixIn;
+                duckOut = 1.0f - envelope * SIDECHAIN_DUCK_LEVEL_DEPTH;
+                break;
+            default:
+                distOut = distKnob;
+                driveOut = driveIn;
+                mixOut = mixIn;
+                break;
+        }
+    }
+
+    Controls buildControls(const ProcessArgs& args) {
+        Controls c;
+
+        float drive, mix;
+        int selectedType = updateControlSmoothers(drive, mix);
+        beginTypeTransitionIfNeeded(selectedType);
+        c.typeBlend = smoothstepUnit(typeTransition);
+        c.type = static_cast<shapetaker::DistortionEngine::Type>(currentDistortionType);
+        c.previousType = static_cast<shapetaker::DistortionEngine::Type>(oldDistortionType);
+
+        float distKnob = getModulatedUnitParam(DIST_PARAM, DIST_CV_INPUT, DIST_ATT_PARAM);
+
+        // The detector takes raw volts and measures the signal's excursion
+        // from zero, so a +/-5 V audio sidechain and a 0-10 V envelope both
+        // reach full scale. See SidechainDetector::process().
+        float envelope = detector.process(inputs[SIDECHAIN_INPUT].getVoltage());
+
+        float rawDist = distKnob;
+        if (inputs[SIDECHAIN_INPUT].isConnected())
+            applySidechainMode(envelope, distKnob, drive, mix, rawDist, c.drive, c.mix, c.duck);
+        else {
+            c.drive = drive;
+            c.mix = mix;
         }
 
-        float typeTransitionShape = smoothstepUnit(typeTransition);
-        
-        // Distortion amount parameter with CV
-        float dist_amount = getModulatedUnitParam(DIST_PARAM, DIST_CV_INPUT, DIST_ATT_PARAM);
+        // Slewed so a stepped CV or a fast knob cannot click the crossfade.
+        c.distBase = distortionSlew.process(args.sampleTime, clampUnit(rawDist));
 
-        // Enhanced sidechain behavior with three modes
-        float combined_distortion, effective_drive, effective_mix;
+        c.contrast = clamp(params[CONTRAST_PARAM].getValue() +
+            (inputs[CONTRAST_CV_INPUT].isConnected()
+                ? normalizeBipolarCV(inputs[CONTRAST_CV_INPUT].getVoltage()) : 0.f),
+            BIPOLAR_MIN, BIPOLAR_MAX);
+        c.tilt = clamp(params[TILT_PARAM].getValue() +
+            (inputs[TILT_CV_INPUT].isConnected()
+                ? normalizeBipolarCV(inputs[TILT_CV_INPUT].getVoltage()) : 0.f),
+            BIPOLAR_MIN, BIPOLAR_MAX);
 
-        if (inputs[SIDECHAIN_INPUT].isConnected()) {
-            float sidechain_intensity = sc_env; // 0.0 to 1.0 based on sidechain input
+        // With MIX shut the wet result is multiplied by zero, so the engines,
+        // the oversamplers and the makeup loop are all pure waste — and at 16
+        // voices they are most of the module's CPU.
+        c.mixOpen = c.mix > MIX_BYPASS_THRESHOLD;
 
-            switch (sidechainMode) {
-                case SIDECHAIN_ENHANCEMENT:
-                    // Both distortion and drive scale together with sidechain
-                    // Knob positions set the maximum values that sidechain can reach
-                    combined_distortion = dist_amount * sidechain_intensity;
-                    effective_drive = drive * sidechain_intensity;
-                    effective_mix = fmaxf(mix, SIDECHAIN_MIN_WET_MIX);
-                    break;
+        // The control-motion detector watches the *base* depth. CONTRAST moves
+        // the depth as well, but it is driven by program level, which is the
+        // one thing this detector must not react to.
+        updateControlMotion(smoothstepUnit(c.distBase / DISTORTION_ONSET_RANGE));
+        return c;
+    }
 
-                case SIDECHAIN_DUCKING:
-                    // Reduce distortion when sidechain is hot
-                    combined_distortion = dist_amount * (1.0f - sidechain_intensity);
-                    effective_drive = drive * (1.0f - sidechain_intensity * SIDECHAIN_DUCK_DRIVE);
-                    effective_mix = mix;
-                    break;
-
-                case SIDECHAIN_DIRECT:
-                    // Sidechain directly controls distortion amount
-                    combined_distortion = sidechain_intensity;
-                    effective_drive = drive;
-                    effective_mix = mix;
-                    break;
-
-                default:
-                    combined_distortion = dist_amount;
-                    effective_drive = drive;
-                    effective_mix = mix;
-                    break;
-            }
-        } else {
-            // Normal mode: knobs control directly
-            combined_distortion = dist_amount;
-            effective_drive = drive;
-            effective_mix = mix;
-        }
-
-        combined_distortion = clampUnit(combined_distortion);
-
-        // Apply smoothing to the combined distortion to prevent clicks
-        float smoothed_distortion = distortion_slew.process(args.sampleTime, combined_distortion);
-        float processed_distortion = smoothed_distortion;
-        float processed_drive = drive;
-        float processed_mix = mix;
-
-        // Apply adaptive smoothing to display values to prevent audio-rate flickering
-        // Calculate rate of change for each parameter
-        float dist_rate = fabsf(processed_distortion - prev_distortion) / args.sampleTime;
-        float drive_rate = fabsf(processed_drive - prev_drive) / args.sampleTime;
-        float mix_rate = fabsf(processed_mix - prev_mix) / args.sampleTime;
-
-        // Update previous values
-        prev_distortion = processed_distortion;
-        prev_drive = processed_drive;
-        prev_mix = processed_mix;
-
-        // Adaptive cutoff frequency: good response up to 10Hz, then averaging above
-        // Rate threshold of ~6.28 corresponds to 10Hz sine wave at full amplitude
-        float dist_smooth_factor = (dist_rate > RATE_THRESHOLD_HZ10) ? displaySmoothSlow : displaySmoothFast;
-        float drive_smooth_factor = (drive_rate > RATE_THRESHOLD_HZ10) ? displaySmoothSlow : displaySmoothFast;
-        float mix_smooth_factor = (mix_rate > RATE_THRESHOLD_HZ10) ? displaySmoothSlow : displaySmoothFast;
-
-        smoothed_distortion_display += (processed_distortion - smoothed_distortion_display) * dist_smooth_factor;
-        smoothed_drive_display += (processed_drive - smoothed_drive_display) * drive_smooth_factor;
-        smoothed_mix_display += (processed_mix - smoothed_mix_display) * mix_smooth_factor;
-
-        // Distortion controls algorithm depth; drive controls how hard the wet path hits it.
-        float distortion_amount = smoothed_distortion;
-        float drive_onset = smoothstepUnit(effective_drive);
-        float distortion_onset = smoothstepUnit(distortion_amount / DISTORTION_ONSET_RANGE);
-        // Makeup engages with distortion presence, NOT the mix knob, so the wet
-        // path is normalized to the clean loudness *before* the wet/dry blend and
-        // sweeping mix becomes an equal-loudness crossfade. When this scaled with
-        // mix, the un-normalized wet - which carries the distortion's large
-        // small-signal gain at low VCA settings - dominated intermediate mix
-        // positions and the level jumped up dramatically as mix was raised.
-        float makeup_amount = distortion_onset;
-        float drive_pre_gain = 1.0f + drive_onset * distortion_amount * DRIVE_PRE_GAIN_SCALE;
-
-        // Control-motion detector. distortion_onset is the dry/wet crossfade
-        // coefficient, and it is what slams the wet level; tracking its rate of
-        // change tells the makeup loop below that the jump it is about to see is
-        // control-driven rather than program material, so it can correct fast
-        // without becoming level-sensitive. Held briefly after the move so the
-        // envelopes have time to converge.
-        float onsetDelta = fabsf(distortion_onset - prevDistortionOnset);
-        prevDistortionOnset = distortion_onset;
+    // Control-motion detector. distOnset is the dry/wet crossfade coefficient,
+    // and it is what slams the wet level; tracking its rate of change tells the
+    // makeup loop that the jump it is about to see is control-driven rather
+    // than program material, so it can correct fast without becoming
+    // level-sensitive. Held briefly after the move so the envelopes converge.
+    void updateControlMotion(float distOnset) {
+        float onsetDelta = fabsf(distOnset - prevDistortionOnset);
+        prevDistortionOnset = distOnset;
         controlMotion = fmaxf(clampUnit(onsetDelta * controlMotionScale),
                               controlMotion - controlMotionDecay);
+    }
 
-        // Distortion LED: product-based (reflects actual distortion heard) plus
-        // a small peak hint so any single knob at ~half shows a subtle glow
-        float product = smoothed_distortion_display * smoothed_drive_display * smoothed_mix_display;
-        float peak = std::max(smoothed_distortion_display, std::max(smoothed_drive_display, smoothed_mix_display));
-        float dist_intensity = clampUnit(product + peak * peak * LED_INTENSITY_PEAK_HINT);
-        // Boost brightness while keeping darker base hues; allow >1.0 pre-clamp for stronger glow.
-        float dist_led_brightness = std::pow(dist_intensity, LED_BRIGHTNESS_GAMMA) * LED_BRIGHTNESS_BOOST;
+    // One stereo side of one voice: distortion, power tracking, adaptive
+    // makeup, wet/dry mix, output conditioning.
+    float processChannel(ChannelState& cs, const Controls& c, const WetMix& w,
+                         float vca, float preDriveBoost) {
+        if (!w.active) {
+            // Nothing downstream of the VCA can contribute; mixMakeup is 1
+            // whenever mix is shut, so this is the same arithmetic with the
+            // dead terms removed.
+            return softLimit(vca * w.mixMakeup);
+        }
 
-        // Color palette for each distortion type (normalized RGB)
-        float dist_r = 0.26f;
-        float dist_g = 0.34f;
-        float dist_b = 0.46f;
-        getDistortionTypeColor(distortion_type, dist_r, dist_g, dist_b);
+        float normalized = (vca * preDriveBoost * w.drivePreGain) * (1.0f / NOMINAL_LEVEL);
+        float wetNorm = processDistortionPath(cs.engine, cs.oversampler,
+                                              normalized, w.distAmount, c.type);
+        if (c.typeBlend < 1.0f) {
+            float oldWetNorm = processDistortionPath(cs.engineOld, cs.oversamplerOld,
+                                                     normalized, w.distAmount, c.previousType);
+            wetNorm = rack::math::crossfade(oldWetNorm, wetNorm, c.typeBlend);
+        }
+        float wet = rack::math::crossfade(vca, wetNorm * NOMINAL_LEVEL, w.distOnset);
 
-        // Apply brightness to the type color, clamping per channel for LED intensity
-        shapetaker::RGBColor currentLEDColor(
-            clampUnit(dist_r * dist_led_brightness),
-            clampUnit(dist_g * dist_led_brightness),
-            clampUnit(dist_b * dist_led_brightness));
-
-        lights[DIST_LED_R].setBrightness(currentLEDColor.r);
-        lights[DIST_LED_G].setBrightness(currentLEDColor.g);
-        lights[DIST_LED_B].setBrightness(currentLEDColor.b);
-        
-        // VCA gain calculation (polyphonic CV support)
-        float base_vca_gain = params[VCA_PARAM].getValue();
-        bool exponential_response = params[RESPONSE_PARAM].getValue() > SWITCH_ON_THRESHOLD;
-        
-        const float normalizationVoltage = NOMINAL_LEVEL;
-        const float invNormalization = 1.0f / normalizationVoltage;
+        // Track power envelopes for wet/dry auto-compensation. Both envelopes
+        // take the fast-attack path only on large power jumps (see
+        // LEVEL_JUMP_RATIO): steady program tracks exactly like the plain
+        // smoothing, note onsets move clean and wet together (ratio stays put),
+        // and a distortion-knob loudness jump — which moves only the wet side —
+        // is caught in milliseconds. controlMotion blends both toward the fast
+        // coefficient while DIST is moving in either direction, because the
+        // signal tests are one-sided and only catch rising level.
         const float makeupMinPower = MAKEUP_MIN_LEVEL * MAKEUP_MIN_LEVEL;
-        const float mix_makeup = 1.0f + effective_mix * MIX_MAKEUP_SCALE * distortion_onset;
-        const bool distortionActive = distortion_amount > DISTORTION_BYPASS_THRESHOLD;
-        const auto currentType = static_cast<shapetaker::DistortionEngine::Type>(currentDistortionType);
-        const auto oldType = static_cast<shapetaker::DistortionEngine::Type>(oldDistortionType);
+        float cleanPower = vca * vca;
+        float wetPower = wet * wet;
+        float cleanCoeff = (cleanPower > cs.cleanPow * LEVEL_JUMP_RATIO) ? levelAttackCoeff : levelSmoothCoeff;
+        cleanCoeff += (levelAttackCoeff - cleanCoeff) * controlMotion;
+        cs.cleanPow += (cleanPower - cs.cleanPow) * cleanCoeff + 1e-18f;
+        float wetCoeff = (wetPower > cs.wetPow * LEVEL_JUMP_RATIO) ? levelAttackCoeff : levelSmoothCoeff;
+        wetCoeff += (levelAttackCoeff - wetCoeff) * controlMotion;
+        cs.wetPow += (wetPower - cs.wetPow) * wetCoeff + 1e-18f;
 
-        // Process one channel (L or R) of one voice: distortion, power
-        // tracking, adaptive makeup, wet/dry mix, and output conditioning.
-        auto processChannel = [&](ChannelState& cs, float vca, float preDriveBoost) -> float {
-            float wet = vca;
-            if (distortionActive) {
-                float normalized = (vca * preDriveBoost * drive_pre_gain) * invNormalization;
-                float wetNorm = processDistortionPath(cs.engine, cs.oversampler,
-                                                      normalized, distortion_amount, currentType);
-                if (typeTransitionShape < 1.0f) {
-                    float oldWetNorm = processDistortionPath(cs.engineOld, cs.oversamplerOld,
-                                                             normalized, distortion_amount, oldType);
-                    wetNorm = rack::math::crossfade(oldWetNorm, wetNorm, typeTransitionShape);
-                }
-                wet = rack::math::crossfade(vca, wetNorm * normalizationVoltage, distortion_onset);
-            }
+        float desiredGain = 1.0f;
+        if (w.makeupAmount > MAKEUP_ACTIVE_THRESHOLD && cs.wetPow > makeupMinPower)
+            desiredGain = (cs.cleanPow > makeupMinPower) ? std::sqrt(cs.cleanPow / cs.wetPow) : 1.0f;
+        desiredGain = clamp(desiredGain, MAKEUP_GAIN_MIN, MAKEUP_GAIN_MAX);
+        // Limiter-style: large reductions apply fast; ordinary ripple and
+        // recovery keep the original lazy smoothing.
+        float gainCoeff = (desiredGain < cs.makeupGain * MAKEUP_DROP_RATIO) ? makeupAttackCoeff : makeupSmoothCoeff;
+        gainCoeff += (makeupAttackCoeff - gainCoeff) * controlMotion;
+        cs.makeupGain += (desiredGain - cs.makeupGain) * gainCoeff;
 
-            // Track power envelopes for wet/dry auto-compensation. Both
-            // envelopes take the fast-attack path only on large power jumps
-            // (see LEVEL_JUMP_RATIO): steady program tracks exactly like the
-            // plain smoothing, note onsets move clean and wet together (ratio
-            // stays put), and a distortion-knob loudness jump — which moves
-            // only the wet side — is caught in milliseconds.
-            float cleanPower = vca * vca;
-            float wetPower = wet * wet;
-            // controlMotion blends both envelopes toward the fast coefficient
-            // while the distortion control is moving, in either direction — the
-            // signal tests below are one-sided and only catch rising level.
-            float cleanCoeff = (cleanPower > cs.cleanPow * LEVEL_JUMP_RATIO) ? levelAttackCoeff : levelSmoothCoeff;
-            cleanCoeff += (levelAttackCoeff - cleanCoeff) * controlMotion;
-            cs.cleanPow += (cleanPower - cs.cleanPow) * cleanCoeff + 1e-18f;
-            float wetCoeff = (wetPower > cs.wetPow * LEVEL_JUMP_RATIO) ? levelAttackCoeff : levelSmoothCoeff;
-            wetCoeff += (levelAttackCoeff - wetCoeff) * controlMotion;
-            cs.wetPow += (wetPower - cs.wetPow) * wetCoeff + 1e-18f;
+        // The adaptive makeup gain level-matches all distortion types to the
+        // clean signal; no per-type boost is needed.
+        float compensated = wet * rack::math::crossfade(1.0f, cs.makeupGain, w.makeupAmount);
 
-            float desiredGain = 1.0f;
-            if (makeup_amount > MAKEUP_ACTIVE_THRESHOLD && cs.wetPow > makeupMinPower) {
-                desiredGain = (cs.cleanPow > makeupMinPower) ? std::sqrt(cs.cleanPow / cs.wetPow) : 1.0f;
-            }
-            desiredGain = clamp(desiredGain, MAKEUP_GAIN_MIN, MAKEUP_GAIN_MAX);
-            // Limiter-style: large reductions apply fast; ordinary ripple and
-            // recovery keep the original lazy smoothing.
-            float gainCoeff = (desiredGain < cs.makeupGain * MAKEUP_DROP_RATIO) ? makeupAttackCoeff : makeupSmoothCoeff;
-            gainCoeff += (makeupAttackCoeff - gainCoeff) * controlMotion;
-            cs.makeupGain += (desiredGain - cs.makeupGain) * gainCoeff;
+        float output = vca * (1.0f - c.mix) + compensated * c.mix;
+        output *= w.mixMakeup;
 
-            // The adaptive makeup gain level-matches all distortion types to
-            // the clean signal; no per-type boost is needed.
-            float activeMakeup = rack::math::crossfade(1.0f, cs.makeupGain, makeup_amount);
-            float compensated = wet * activeMakeup;
+        if (!std::isfinite(output))
+            output = 0.0f;
+        return softLimit(output);
+    }
 
-            // Wet/dry crossfade (effective_mix covers sidechain modes), with
-            // a slight boost to compensate the wet/dry balance.
-            float output = vca * (1.0f - effective_mix) + compensated * effective_mix;
-            output *= mix_makeup;
+    // Per-voice VCA gain: knob plus polyphonic CV, response curve, smoothing.
+    float voiceVcaGain(int ch, float knobGain, bool exponential, bool initialize) {
+        float gain = knobGain;
+        if (inputs[VCA_CV_INPUT].isConnected())
+            gain += clamp(normalizeCV10V(inputs[VCA_CV_INPUT].getPolyVoltage(ch)),
+                          BIPOLAR_MIN, BIPOLAR_MAX);
+        gain = clamp(gain, UNIT_MIN, VCA_GAIN_MAX);
+        if (exponential)
+            gain *= gain;
 
-            // Safety check for NaN/infinity
-            if (!std::isfinite(output)) output = 0.0f;
-            return softLimit(output);
-        };
+        VoiceState& vs = voiceState[ch];
+        if (initialize)
+            vs.smoothedVcaGain = gain;
+        else
+            vs.smoothedVcaGain += (gain - vs.smoothedVcaGain) * vcaSmoothCoeff;
+        return vs.smoothedVcaGain;
+    }
 
-        // Process each voice
-        for (int ch = 0; ch < channels; ch++) {
-            VoiceState& vs = voiceState[ch];
+    void processVoice(int ch, const Controls& c, bool linked, float vcaGain) {
+        VoiceState& vs = voiceState[ch];
 
-            // Per-voice VCA gain calculation
-            float vca_gain = base_vca_gain;
+        float inputL = inputs[AUDIO_L_INPUT].getPolyVoltage(ch);
+        float inputR = linked ? inputL
+            : (inputs[AUDIO_R_INPUT].isConnected() ? inputs[AUDIO_R_INPUT].getPolyVoltage(ch) : inputL);
 
-            if (inputs[VCA_CV_INPUT].isConnected()) {
-                float cv = normalizeCV10V(inputs[VCA_CV_INPUT].getPolyVoltage(ch));
-                cv = clamp(cv, BIPOLAR_MIN, BIPOLAR_MAX);
-                vca_gain += cv; // Direct CV control without attenuverter
-            }
+        float baseL = inputL * vcaGain;
+        float baseR = inputR * vcaGain;
 
-            vca_gain = clamp(vca_gain, UNIT_MIN, VCA_GAIN_MAX);
+        // Aggression: a hot signal through a wide-open VCA pushes a little
+        // extra gain and drive into the distortion.
+        float openFactor = clamp((vcaGain - VCA_OPEN_START) / VCA_OPEN_RANGE, UNIT_MIN, UNIT_MAX);
+        float signalPeak = fmaxf(fabsf(baseL), fabsf(baseR));
+        float aggressionCoeff = (signalPeak > vs.aggressionEnv) ? aggressionAttackCoeff : aggressionReleaseCoeff;
+        vs.aggressionEnv += (signalPeak - vs.aggressionEnv) * aggressionCoeff;
+        float hotSignal = clamp((vs.aggressionEnv - HOT_SIGNAL_START_V) / HOT_SIGNAL_RANGE_V, UNIT_MIN, UNIT_MAX);
+        float aggression = openFactor * hotSignal;
+        float aggressionGain = 1.0f + aggression * AGGRESSION_GAIN_SCALE;
+        float preDriveBoost = 1.0f + aggression * PRE_DRIVE_BOOST_SCALE;
 
-            // Apply response curve
-            if (exponential_response) {
-                vca_gain = vca_gain * vca_gain; // Square for exponential
-            }
+        // CONTRAST: the voice's own loudness pushes the distortion depth
+        // either side of the DIST knob. Positive makes loud passages dirty and
+        // *cleans up* quiet ones; negative does the reverse, so a note grits up
+        // as it decays. It reads the same envelope the aggression feature
+        // already tracks, measured against nominal level rather than against
+        // the aggression feature's much higher threshold.
+        //
+        // The level term is centred on 0.5 so the whole expression is linear in
+        // c.contrast. The original branched on the sign and both branches
+        // returned a positive offset, which meant CONTRAST could only ever add
+        // dirt: an LFO into CONTRAST_CV came out half-wave rectified (at full
+        // level the negative half did nothing at all, and at half level both
+        // halves gave the same value, so the modulation lost its direction).
+        //
+        // Per voice, not global: in a chord this lets a quiet note break up
+        // while a loud one stays clean, which is the whole reason every voice
+        // owns its own engines.
+        float level = clamp(vs.aggressionEnv / CONTRAST_FULL_LEVEL_V, UNIT_MIN, UNIT_MAX);
+        float contrastAdd = c.contrast * (level - 0.5f) * 2.0f * CONTRAST_RANGE;
+        float voiceDist = clamp(c.distBase + contrastAdd, UNIT_MIN, UNIT_MAX);
 
-            if (initializeVoiceSmoothers) {
-                vs.smoothedVcaGain = vca_gain;
-            } else {
-                vs.smoothedVcaGain += (vca_gain - vs.smoothedVcaGain) * vcaSmoothCoeff;
-            }
-            vca_gain = vs.smoothedVcaGain;
+        // TILT splits that depth across the two sides, so the same input comes
+        // back with one side dirtier than the other. Everything before this
+        // point is identical L and R, which is what made the module dual-mono.
+        //
+        // The pair slides back inside [0,1] rather than letting the clamp eat
+        // whichever side runs off the end. Without it the same TILT setting
+        // gave a different spread depending on where DIST sat — 0.25 at either
+        // rail against 0.50 in the middle — so tilt read as a stereo effect
+        // that faded out as you turned the distortion up. The cost is that
+        // near the rails the mean depth moves with TILT, which is unavoidable:
+        // nothing can be dirtier than full.
+        static_assert(TILT_RANGE <= 0.5f, "tilt centre clamp inverts past 0.5");
+        float tiltOffset = c.tilt * TILT_RANGE;
+        float tiltCentre = clamp(voiceDist, fabsf(tiltOffset), UNIT_MAX - fabsf(tiltOffset));
+        WetMix wetL = deriveWetMix(c, tiltCentre - tiltOffset);
+        WetMix wetR = deriveWetMix(c, tiltCentre + tiltOffset);
 
-            // Get audio inputs for this voice
-            float input_l = inputs[AUDIO_L_INPUT].getPolyVoltage(ch);
-            float input_r = linked ? input_l :
-                           (inputs[AUDIO_R_INPUT].isConnected() ? inputs[AUDIO_R_INPUT].getPolyVoltage(ch) : input_l);
-
-            float base_vca_l = input_l * vca_gain;
-            float base_vca_r = input_r * vca_gain;
-
-            // Aggression: a hot signal through a wide-open VCA pushes a
-            // little extra gain and drive into the distortion.
-            float openFactor = clamp((vca_gain - VCA_OPEN_START) / VCA_OPEN_RANGE, UNIT_MIN, UNIT_MAX);
-            float signalPeak = fmaxf(fabsf(base_vca_l), fabsf(base_vca_r));
-            float aggressionCoeff = (signalPeak > vs.aggressionEnv) ? aggressionAttackCoeff : aggressionReleaseCoeff;
-            vs.aggressionEnv += (signalPeak - vs.aggressionEnv) * aggressionCoeff;
-            float hotSignal = clamp((vs.aggressionEnv - HOT_SIGNAL_START_V) / HOT_SIGNAL_RANGE_V, UNIT_MIN, UNIT_MAX);
-            float aggression = openFactor * hotSignal;
-            float aggression_gain = 1.0f + aggression * AGGRESSION_GAIN_SCALE;
-            float pre_drive_boost = 1.0f + aggression * PRE_DRIVE_BOOST_SCALE;
-
-            float vca_l = base_vca_l * aggression_gain;
-            float vca_r = base_vca_r * aggression_gain;
-
-            // Give the engines a fresh start when distortion re-engages.
-            if (!distortionActive) {
-                vs.wasDistortionBypassed = true;
-            } else if (vs.wasDistortionBypassed) {
-                vs.resetDistortion();
-                vs.wasDistortionBypassed = false;
-            }
-
-            outputs[AUDIO_L_OUTPUT].setVoltage(processChannel(vs.left, vca_l, pre_drive_boost), ch);
-            outputs[AUDIO_R_OUTPUT].setVoltage(processChannel(vs.right, vca_r, pre_drive_boost), ch);
+        // Give the engines a fresh start when the wet path re-engages —
+        // whether it was DIST, CONTRAST or MIX that had it shut. Their filter
+        // and ADAA history is as stale as the moment they stopped being
+        // called, and the first secant off a stale sample is a step.
+        if (!wetL.active && !wetR.active) {
+            vs.wasDistortionBypassed = true;
+        } else if (vs.wasDistortionBypassed) {
+            vs.resetDistortion();
+            vs.wasDistortionBypassed = false;
         }
 
-        typeTransition = clampUnit(typeTransition + typeTransitionStep);
+        outputs[AUDIO_L_OUTPUT].setVoltage(
+            processChannel(vs.left, c, wetL, baseL * aggressionGain, preDriveBoost), ch);
+        outputs[AUDIO_R_OUTPUT].setVoltage(
+            processChannel(vs.right, c, wetR, baseR * aggressionGain, preDriveBoost), ch);
+    }
 
-        // Gain jewel: show effective VCA gain (knob + CV). Mirrors the audio
-        // path exactly, including its VCA_GAIN_MAX clamp and the square that
-        // the exponential curve applies afterwards, so CV above unity is
-        // reported rather than clipped away before it is ever displayed.
-        const float maxDisplayGain = exponential_response
-            ? VCA_GAIN_MAX * VCA_GAIN_MAX
-            : VCA_GAIN_MAX;
-        float gain_cv_level = 0.0f;
-        if (inputs[VCA_CV_INPUT].isConnected()) {
-            // Use maximum effective gain across all channels
-            for (int ch = 0; ch < channels; ch++) {
-                float cv = normalizeCV10V(inputs[VCA_CV_INPUT].getPolyVoltage(ch));
-                cv = clamp(cv, BIPOLAR_MIN, BIPOLAR_MAX);
-                float effective_gain = clamp(base_vca_gain + cv, UNIT_MIN, VCA_GAIN_MAX);
-                if (exponential_response)
-                    effective_gain *= effective_gain;
-                gain_cv_level = fmaxf(gain_cv_level, effective_gain);
-            }
-        } else {
-            // No CV connected - show the effective knob gain.
-            gain_cv_level = clamp(base_vca_gain, UNIT_MIN, VCA_GAIN_MAX);
-            if (exponential_response)
-                gain_cv_level *= gain_cv_level;
+    // Adaptive smoothing on the values the jewels read, so an audio-rate CV on
+    // DIST/DRIVE/MIX does not make them flicker. Cheap, and it has to run every
+    // sample because the rate test is a per-sample difference; only the
+    // expensive part of the display (updateLights) is divided down.
+    void updateDisplaySmoothers(const Controls& c, const ProcessArgs& args) {
+        float distRate = fabsf(c.distBase - prevDistDisplay) / args.sampleTime;
+        float driveRate = fabsf(c.drive - prevDriveDisplay) / args.sampleTime;
+        float mixRate = fabsf(c.mix - prevMixDisplay) / args.sampleTime;
+        prevDistDisplay = c.distBase;
+        prevDriveDisplay = c.drive;
+        prevMixDisplay = c.mix;
+
+        // Good response up to 10 Hz, averaging above it.
+        smoothedDistDisplay += (c.distBase - smoothedDistDisplay) *
+            ((distRate > RATE_THRESHOLD_HZ10) ? displaySmoothSlow : displaySmoothFast);
+        smoothedDriveDisplay += (c.drive - smoothedDriveDisplay) *
+            ((driveRate > RATE_THRESHOLD_HZ10) ? displaySmoothSlow : displaySmoothFast);
+        smoothedMixDisplay += (c.mix - smoothedMixDisplay) *
+            ((mixRate > RATE_THRESHOLD_HZ10) ? displaySmoothSlow : displaySmoothFast);
+    }
+
+    // Highest effective VCA gain across the active voices, mirroring the audio
+    // path exactly — including the VCA_GAIN_MAX clamp and the square that the
+    // exponential curve applies afterwards — so CV above unity is reported
+    // rather than clipped away before it is ever displayed.
+    float peakVcaGain(int channels, float knobGain, bool exponential) {
+        if (!inputs[VCA_CV_INPUT].isConnected()) {
+            float gain = clamp(knobGain, UNIT_MIN, VCA_GAIN_MAX);
+            return exponential ? gain * gain : gain;
         }
+        float peak = 0.0f;
+        for (int ch = 0; ch < channels; ++ch) {
+            float cv = clamp(normalizeCV10V(inputs[VCA_CV_INPUT].getPolyVoltage(ch)),
+                             BIPOLAR_MIN, BIPOLAR_MAX);
+            float gain = clamp(knobGain + cv, UNIT_MIN, VCA_GAIN_MAX);
+            if (exponential)
+                gain *= gain;
+            peak = fmaxf(peak, gain);
+        }
+        return peak;
+    }
 
-        // Brightness covers 0..unity only, on the same sqrt curve as before —
-        // low-end visibility, with a fast symmetric slew so decreases follow
-        // knob/CV motion as readily as increases do. Knob-only patches never
-        // exceed unity, so they look exactly as they always have.
-        float gainTarget = clamp(std::sqrt(fminf(gain_cv_level, UNIT_MAX)), UNIT_MIN, UNIT_MAX);
+    void updateLights(int channels, float knobGain, bool exponential, float duck, float dt) {
+        // ---- Distortion jewel ------------------------------------------
+        // Product-based, so it reflects the distortion actually heard, plus a
+        // small peak hint so any single control at ~half shows a subtle glow.
+        // The three terms are the post-sidechain values: in Enhancement mode an
+        // idle sidechain means no distortion, and the jewel has to say so.
+        float product = smoothedDistDisplay * smoothedDriveDisplay * smoothedMixDisplay;
+        float peak = std::max(smoothedDistDisplay,
+                              std::max(smoothedDriveDisplay, smoothedMixDisplay));
+        float intensity = clampUnit(product + peak * peak * LED_INTENSITY_PEAK_HINT);
+        // Brighter overall while keeping darker base hues; >1.0 pre-clamp is
+        // deliberate, for a stronger glow.
+        float brightness = std::pow(intensity, LED_BRIGHTNESS_GAMMA) * LED_BRIGHTNESS_BOOST;
+
+        float r, g, b;
+        getDistortionTypeColor(currentDistortionType, r, g, b);
+        lights[DIST_LED_R].setBrightness(clampUnit(r * brightness));
+        lights[DIST_LED_G].setBrightness(clampUnit(g * brightness));
+        lights[DIST_LED_B].setBrightness(clampUnit(b * brightness));
+
+        // ---- Gain jewel -------------------------------------------------
+        float gainLevel = peakVcaGain(channels, knobGain, exponential) * duck;
+        const float maxDisplayGain = exponential ? VCA_GAIN_MAX * VCA_GAIN_MAX : VCA_GAIN_MAX;
+
+        // Brightness covers 0..unity only, on a sqrt curve for low-end
+        // visibility. Knob-only patches never exceed unity, so they look
+        // exactly as they always have.
+        float gainTarget = clamp(std::sqrt(fminf(gainLevel, UNIT_MAX)), UNIT_MIN, UNIT_MAX);
         // Past unity the jewel cannot get any brighter, so the CV-driven boost
         // region (up to 2x, or 4x through the exponential curve) reads as the
         // lens running hot toward white instead of simply pinning.
         float boostTarget = (maxDisplayGain > UNIT_MAX)
-            ? clampUnit((gain_cv_level - UNIT_MAX) / (maxDisplayGain - UNIT_MAX))
+            ? clampUnit((gainLevel - UNIT_MAX) / (maxDisplayGain - UNIT_MAX))
             : UNIT_MIN;
-        smoothed_gain_led += (gainTarget - smoothed_gain_led) * gainLedSmoothCoeff;
-        smoothed_gain_boost += (boostTarget - smoothed_gain_boost) * gainLedSmoothCoeff;
+        // dt is the divided interval, so the jewel slews at the same real-world
+        // rate it did when this ran every sample.
+        float coeff = clampUnit(1.0f - expf(-2.0f * (float)M_PI * GAIN_LED_RESPONSE_HZ * dt));
+        smoothedGainLed += (gainTarget - smoothedGainLed) * coeff;
+        smoothedGainBoost += (boostTarget - smoothedGainBoost) * coeff;
 
         using DisplayTheme = shapetaker::ui::ThemeManager::DisplayTheme;
         auto theme = static_cast<DisplayTheme::Theme>(getEffectiveGainJewelTheme());
@@ -925,16 +1062,49 @@ struct Chiaroscuro : Module {
         // leaving the shared amber palette unchanged for other modules.
         if (theme == DisplayTheme::AMBER)
             jewelColor = nvgRGB(255, 72, 16);
-        // Run the lens toward white in the above-unity boost region. Stops
-        // short of pure white so the theme colour stays recognisable even with
-        // the VCA CV driven fully hot.
-        float whiteMix = smoothed_gain_boost * GAIN_BOOST_WHITE_MIX;
-        float jewelR = rack::math::crossfade(jewelColor.r, UNIT_MAX, whiteMix);
-        float jewelG = rack::math::crossfade(jewelColor.g, UNIT_MAX, whiteMix);
-        float jewelB = rack::math::crossfade(jewelColor.b, UNIT_MAX, whiteMix);
-        lights[GAIN_LED_R].setBrightness(jewelR * smoothed_gain_led);
-        lights[GAIN_LED_G].setBrightness(jewelG * smoothed_gain_led);
-        lights[GAIN_LED_B].setBrightness(jewelB * smoothed_gain_led);
+        // Stops short of pure white so the theme colour stays recognisable even
+        // with the VCA CV driven fully hot.
+        float whiteMix = smoothedGainBoost * GAIN_BOOST_WHITE_MIX;
+        lights[GAIN_LED_R].setBrightness(rack::math::crossfade(jewelColor.r, UNIT_MAX, whiteMix) * smoothedGainLed);
+        lights[GAIN_LED_G].setBrightness(rack::math::crossfade(jewelColor.g, UNIT_MAX, whiteMix) * smoothedGainLed);
+        lights[GAIN_LED_B].setBrightness(rack::math::crossfade(jewelColor.b, UNIT_MAX, whiteMix) * smoothedGainLed);
+    }
+
+    void process(const ProcessArgs& args) override {
+        // Voice count follows the wider of the two audio inputs.
+        int channels = polyProcessor.updateChannels(
+            {inputs[AUDIO_L_INPUT], inputs[AUDIO_R_INPUT]},
+            {outputs[AUDIO_L_OUTPUT], outputs[AUDIO_R_OUTPUT]});
+
+        bool initializeVoiceSmoothers = !smoothersInitialized;
+        Controls c = buildControls(args);
+
+        // Coming back from the MIX bypass, the power envelopes and the makeup
+        // gain are as stale as the moment they were parked. Forcing the
+        // control-motion flag hands them the fast coefficients for the hold
+        // window so they reconverge in milliseconds instead of a tenth of a
+        // second of uncompensated wet signal.
+        bool wetReachable = c.mixOpen &&
+            (c.distBase > DISTORTION_BYPASS_THRESHOLD || c.contrast != 0.f);
+        if (wetReachable && wetPathWasBypassed)
+            controlMotion = 1.0f;
+        wetPathWasBypassed = !wetReachable;
+
+        updateDisplaySmoothers(c, args);
+
+        bool linked = params[LINK_PARAM].getValue() > SWITCH_ON_THRESHOLD;
+        float knobGain = params[VCA_PARAM].getValue();
+        bool exponential = params[RESPONSE_PARAM].getValue() > SWITCH_ON_THRESHOLD;
+
+        for (int ch = 0; ch < channels; ch++)
+            processVoice(ch, c, linked,
+                voiceVcaGain(ch, knobGain, exponential, initializeVoiceSmoothers) * c.duck);
+
+        typeTransition = clampUnit(typeTransition + typeTransitionStep);
+
+        if (lightDivider.process())
+            updateLights(channels, knobGain, exponential, c.duck,
+                         args.sampleTime * LIGHT_UPDATE_DIVISION);
     }
 
 private:
@@ -956,7 +1126,273 @@ struct ChiaroscuroJewelLED : JewelLEDLarge {
     }
 };
 
-// Module widget
+// ---------------------------------------------------------------------------
+// Distortion type placard
+//
+// A bronze scale plate riveted alongside the blade selector, engraving all five
+// topologies against their switch positions. Static: the blade itself says
+// which position is live, so the placard is a nameplate, not an indicator.
+// Which side of the switch it sits on is the panel marker's business, not this
+// widget's — only the shared centre x matters, see DETENT_PITCH_MM.
+//
+// It only fits because the VCA knob came down from 27mm to 22mm. At 27mm the
+// knob bottomed out at y=34.0 against a blade top of 36.09 — 2.1mm, which holds
+// nothing. At 22mm centred on y=19 (level with the jewels) it bottoms out at
+// 30.0, opening a 6.09mm band. 22mm is also this codebase's documented large-
+// knob size, so the shrink is a return to the house standard rather than a
+// concession to the placard.
+//
+// **The labels sit on the blade's own detent pitch, not on a fraction of the
+// placard.** `DETENT_PITCH_MM` is derived from the switch widget's geometry —
+// a 24.15mm box with 9% margins, five positions 4.9507mm apart — so each label
+// sits directly over the position it names and stays there even if the marker
+// is scaled. It is the one measurement in this widget that belongs to a
+// different widget, which is exactly why it must not become a fraction of this
+// one. The placard is sized to fit that pitch, not the other way round.
+// ---------------------------------------------------------------------------
+
+struct ChiaroscuroTypePlacard : widget::Widget {
+    // Fallback only; the live size comes from the marker's rx/ry, so everything
+    // inside is a fraction of box.size and never absolute mm.
+    static constexpr float PLACARD_W_MM = 26.0f;
+    static constexpr float PLACARD_H_MM = 5.2f;
+
+    // The blade's own detent spacing, in mm, derived from its widget geometry:
+    // a 24.15mm box with 9% margins puts five positions 4.9507mm apart. Labels
+    // are laid out on THIS pitch about the placard's centre, not on a fraction
+    // of the placard width, so they stay locked to the switch even if the
+    // marker is scaled. It is the one measurement here that belongs to another
+    // widget, which is exactly why it must not become a fraction of this one.
+    static constexpr float DETENT_PITCH_MM = 4.9507f;
+
+    static constexpr float NAME_SIZE_MM = 1.85f;
+    static constexpr float RIVET_MM     = 0.85f;
+    static constexpr float CORNER_MM    = 0.55f;
+
+    float cachedNameSize = 0.f;
+    float cachedNameFor  = -1.f;
+
+    ChiaroscuroTypePlacard() {
+        box.size = mm2px(Vec(PLACARD_W_MM, PLACARD_H_MM));
+    }
+
+    // Four characters, not five. At the blade's 4.95mm detent pitch the label
+    // budget is 4.26mm, where "CRUSH" measures 1.21mm — under the panel's 1.5mm
+    // engraving standard. Dropping to "CRSH" makes RING the longest label and
+    // buys every one of them 1.53mm. Three-letter codes would reach 1.92mm but
+    // cost all five their readability as words; only this one is abbreviated.
+    static const char* const* names() {
+        static const char* t[Chiaroscuro::DISTORTION_TYPE_COUNT] =
+            {"CLIP", "SAT", "FOLD", "CRSH", "RING"};
+        return t;
+    }
+
+    // Held, not looked up per call. engrave() runs five times a frame and
+    // asset::system() builds a fresh path string on each one before loadFont
+    // even reaches its cache.
+    std::shared_ptr<Font> font;
+
+    std::shared_ptr<Font> placardFont() {
+        if (!font)
+            font = APP->window->loadFont(asset::system("res/fonts/DejaVuSans.ttf"));
+        return font;
+    }
+
+    // Engraved text: a dark groove with a pale bronze lip catching light on its
+    // lower edge. Drawn as two passes rather than one flat fill, because flat
+    // text on metal reads as printed and this panel's legends are all struck.
+    void engrave(NVGcontext* vg, const char* text, float x, float y,
+                 float size, float depth, int alpha) {
+        std::shared_ptr<Font> font = placardFont();
+        if (!font)
+            return;
+        nvgFontFaceId(vg, font->handle);
+        nvgFontSize(vg, size);
+        nvgTextAlign(vg, NVG_ALIGN_CENTER | NVG_ALIGN_MIDDLE);
+        nvgFillColor(vg, nvgRGBA(0xe8, 0xd2, 0xa4, (unsigned char)(alpha * 0.42f)));
+        nvgText(vg, x, y + depth, text, nullptr);
+        nvgFillColor(vg, nvgRGBA(0x2a, 0x1c, 0x0c, (unsigned char)alpha));
+        nvgText(vg, x, y, text, nullptr);
+    }
+
+    // One size for every label, fitted to the widest. Fitting per cell would
+    // shrink only CRUSH and step the row between two sizes.
+    float nameSize(NVGcontext* vg, float cellWidth) {
+        if (cachedNameFor == cellWidth)
+            return cachedNameSize;
+        float size = mm2px(NAME_SIZE_MM);
+        std::shared_ptr<Font> font = placardFont();
+        if (font) {
+            nvgFontFaceId(vg, font->handle);
+            nvgFontSize(vg, size);
+            float widest = 0.f;
+            for (int i = 0; i < Chiaroscuro::DISTORTION_TYPE_COUNT; i++)
+                widest = std::max(widest, nvgTextBounds(vg, 0.f, 0.f, names()[i], nullptr, nullptr));
+            if (widest > cellWidth && widest > 0.f)
+                size *= cellWidth / widest;
+        }
+        cachedNameSize = size;
+        cachedNameFor = cellWidth;
+        return size;
+    }
+
+    // Deterministic speckle. A fixed hash rather than random(), so the dust
+    // does not crawl between frames.
+    static float dust01(int i) {
+        uint32_t h = (uint32_t)i * 2654435761u;
+        h ^= h >> 15;
+        h *= 2246822519u;
+        h ^= h >> 13;
+        return (float)(h & 0xffffu) / 65535.f;
+    }
+
+    void draw(const DrawArgs& args) override {
+        NVGcontext* vg = args.vg;
+        float w = box.size.x;
+        float h = box.size.y;
+        float scale = w / mm2px(PLACARD_W_MM);
+        float r = mm2px(CORNER_MM) * scale;
+
+        nvgSave(vg);
+
+        // Seat shadow, so the plate sits on the panel rather than floating.
+        NVGpaint seat = nvgBoxGradient(vg, 0.f, h * 0.10f, w, h, r, h * 0.30f,
+                                       nvgRGBA(0, 0, 0, 105), nvgRGBA(0, 0, 0, 0));
+        nvgBeginPath(vg);
+        nvgRect(vg, -h * 0.5f, -h * 0.35f, w + h, h * 1.9f);
+        nvgRoundedRect(vg, 0.f, 0.f, w, h, r);
+        nvgPathWinding(vg, NVG_HOLE);
+        nvgFillPaint(vg, seat);
+        nvgFill(vg);
+
+        // Bronze body, on the panel's own brassNut ramp: c9a34d / 7a5a2a /
+        // 3d2a12. Two stops top-to-bottom with the highlight held off the very
+        // top edge, which is what makes it read as rolled metal and not a
+        // gradient swatch.
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, 0.f, 0.f, w, h, r);
+        NVGpaint body = nvgLinearGradient(vg, 0.f, 0.f, 0.f, h,
+                                          nvgRGB(0x78, 0x5a, 0x2f), nvgRGB(0x30, 0x20, 0x0e));
+        nvgFillPaint(vg, body);
+        nvgFill(vg);
+
+        // Catch light along the top third.
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, 0.f, 0.f, w, h, r);
+        NVGpaint catchLight = nvgLinearGradient(vg, 0.f, h * 0.05f, 0.f, h * 0.42f,
+                                                nvgRGBA(0xc9, 0xa3, 0x4d, 88),
+                                                nvgRGBA(0xc9, 0xa3, 0x4d, 0));
+        nvgFillPaint(vg, catchLight);
+        nvgFill(vg);
+
+        // Dust: a cool grey film that settles heaviest along the bottom lip and
+        // into the corners. Warm bronze under a cool film is what reads as
+        // aged; tinting the bronze itself just makes it look muddy.
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, 0.f, 0.f, w, h, r);
+        NVGpaint film = nvgLinearGradient(vg, 0.f, h * 0.18f, 0.f, h,
+                                          nvgRGBA(0xb8, 0xae, 0x9c, 0),
+                                          nvgRGBA(0xa8, 0xa0, 0x92, 108));
+        nvgFillPaint(vg, film);
+        nvgFill(vg);
+
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, 0.f, 0.f, w, h, r);
+        NVGpaint grime = nvgBoxGradient(vg, w * 0.10f, h * 0.10f, w * 0.80f, h * 0.80f,
+                                        r, h * 0.62f,
+                                        nvgRGBA(0x1a, 0x12, 0x08, 0),
+                                        nvgRGBA(0x1a, 0x12, 0x08, 150));
+        nvgFillPaint(vg, grime);
+        nvgFill(vg);
+
+        // A flat grey wash over everything, weak but even. The gradients alone
+        // still read as clean metal; what makes bronze look old is that its
+        // whole surface has lost saturation, not just its shadows.
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, 0.f, 0.f, w, h, r);
+        nvgFillColor(vg, nvgRGBA(0x9a, 0x93, 0x86, 34));
+        nvgFill(vg);
+
+        // Speckle.
+        nvgSave(vg);
+        nvgIntersectScissor(vg, 0.f, 0.f, w, h);
+        for (int i = 0; i < 46; i++) {
+            float px = dust01(i * 3 + 1) * w;
+            float py = dust01(i * 3 + 2) * h;
+            float pr = (0.20f + dust01(i * 3 + 3) * 0.55f) * scale;
+            int a = (int)(18.f + dust01(i * 7 + 5) * 42.f);
+            nvgBeginPath(vg);
+            nvgCircle(vg, px, py, pr);
+            nvgFillColor(vg, (i & 1) ? nvgRGBA(0xd8, 0xd0, 0xc0, (unsigned char)a)
+                                     : nvgRGBA(0x24, 0x1a, 0x0e, (unsigned char)a));
+            nvgFill(vg);
+        }
+        nvgRestore(vg);
+
+        // Milled edges.
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, 0.45f, 0.45f, w - 0.9f, h - 0.9f, r - 0.25f);
+        nvgStrokeWidth(vg, 0.7f);
+        nvgStrokeColor(vg, nvgRGBA(0xe0, 0xc4, 0x8a, 62));
+        nvgStroke(vg);
+        nvgBeginPath(vg);
+        nvgRoundedRect(vg, 0.f, 0.f, w, h, r);
+        nvgStrokeWidth(vg, 0.9f);
+        nvgStrokeColor(vg, nvgRGBA(0x14, 0x0d, 0x06, 165));
+        nvgStroke(vg);
+
+        // One centred row on the blade's detent pitch, so each label sits
+        // directly over the position it names. That alignment carries the
+        // mapping, which is why there are no position numerals: with the labels
+        // this precisely placed the numerals were redundant, and they cost the
+        // row more than half its height.
+        int count = Chiaroscuro::DISTORTION_TYPE_COUNT;
+        float pitch = mm2px(DETENT_PITCH_MM);
+        float ns = nameSize(vg, pitch * 0.86f);
+
+        for (int i = 0; i < count; i++) {
+            float cx = w * 0.5f + ((float)i - (float)(count / 2)) * pitch;
+            engrave(vg, names()[i], cx, h * 0.5f, ns, 0.55f * scale, 232);
+        }
+
+        drawRivets(vg, scale);
+
+        nvgRestore(vg);
+        Widget::draw(args);
+    }
+
+private:
+    // Four corner rivets. The end screws these replaced could not survive the
+    // narrower plate: at the blade's width the outermost labels reach to within
+    // 1.1mm of the edge, and a screw big enough to read would have sat on CLIP
+    // and RING. Corner rivets clear the single centred label row vertically
+    // instead of fighting it horizontally.
+    void drawRivets(NVGcontext* vg, float scale) {
+        float w = box.size.x;
+        float h = box.size.y;
+        float d = mm2px(RIVET_MM) * scale;
+        float rr = mm2px(0.40f) * scale;
+        const Vec at[4] = {Vec(d, d), Vec(w - d, d), Vec(d, h - d), Vec(w - d, h - d)};
+        for (int i = 0; i < 4; i++) {
+            nvgBeginPath(vg);
+            nvgCircle(vg, at[i].x, at[i].y + 0.25f * scale, rr);
+            nvgFillColor(vg, nvgRGBA(0, 0, 0, 95));
+            nvgFill(vg);
+
+            nvgBeginPath(vg);
+            nvgCircle(vg, at[i].x, at[i].y, rr);
+            NVGpaint head = nvgLinearGradient(vg, at[i].x, at[i].y - rr,
+                                              at[i].x, at[i].y + rr,
+                                              nvgRGB(0xd2, 0xb0, 0x6a), nvgRGB(0x55, 0x3c, 0x1a));
+            nvgFillPaint(vg, head);
+            nvgFill(vg);
+            nvgStrokeWidth(vg, 0.45f);
+            nvgStrokeColor(vg, nvgRGBA(0x14, 0x0d, 0x06, 150));
+            nvgStroke(vg);
+        }
+    }
+};
+
 struct ChiaroscuroWidget : ShapetakerModuleWidget {
 
     void appendContextMenu(Menu* menu) override {
@@ -976,6 +1412,7 @@ struct ChiaroscuroWidget : ShapetakerModuleWidget {
         menu->addChild(createCheckMenuItem("Enhancement (Trigger)", "", [=]{ return module->sidechainMode == Chiaroscuro::SIDECHAIN_ENHANCEMENT; }, [=]{ module->sidechainMode = Chiaroscuro::SIDECHAIN_ENHANCEMENT; }));
         menu->addChild(createCheckMenuItem("Ducking (Inverse)",     "", [=]{ return module->sidechainMode == Chiaroscuro::SIDECHAIN_DUCKING;     }, [=]{ module->sidechainMode = Chiaroscuro::SIDECHAIN_DUCKING;     }));
         menu->addChild(createCheckMenuItem("Direct Control",        "", [=]{ return module->sidechainMode == Chiaroscuro::SIDECHAIN_DIRECT;      }, [=]{ module->sidechainMode = Chiaroscuro::SIDECHAIN_DIRECT;      }));
+        menu->addChild(createCheckMenuItem("Duck Level (classic)",   "", [=]{ return module->sidechainMode == Chiaroscuro::SIDECHAIN_DUCK_LEVEL; }, [=]{ module->sidechainMode = Chiaroscuro::SIDECHAIN_DUCK_LEVEL; }));
 
         using DisplayTheme = shapetaker::ui::ThemeManager::DisplayTheme;
 
@@ -1007,51 +1444,94 @@ struct ChiaroscuroWidget : ShapetakerModuleWidget {
         LayoutHelper::PanelSVGParser parser(svgPath);
         auto centerPx = LayoutHelper::createCenterPxHelper(parser);
 
-        auto addKnobWithShadow = [this](app::ParamWidget* knob) {
-            ::addKnobWithShadow(this, knob);
-        };
+        // Panel grid (14 HP): five slots at 12.5mm pitch across the 71.12mm panel.
+        //   S1 10.56   S2 23.06   S3 35.56   S4 48.06   S5 60.56
+        // The knob columns are S1/S3/S5 (25mm apart). CONTRAST and TILT take
+        // S2/S4 and interleave with the CV jacks, because the panel has no
+        // spare vertical room for a row of their own.
 
         // Jewel LEDs
         addChild(createLightCentered<ChiaroscuroJewelLED>(
-            centerPx("gain_led", 9.480f, 19.000f), module, Chiaroscuro::GAIN_LED_R));
+            centerPx("gain_led", 10.560f, 19.000f), module, Chiaroscuro::GAIN_LED_R));
         addChild(createLightCentered<ChiaroscuroJewelLED>(
-            centerPx("dist_amt_led", 51.480f, 19.000f), module, Chiaroscuro::DIST_LED_R));
+            centerPx("dist_amt_led", 60.560f, 19.000f), module, Chiaroscuro::DIST_LED_R));
 
-        // Main VCA knob — Vintage XLarge (27mm)
-        addKnobWithShadow(createParamCentered<ShapetakerKnobVintageXLarge>(centerPx("vca-knob", 30.480f, 20.500f), module, Chiaroscuro::VCA_PARAM));
+        // Main VCA knob — Vintage Large (22mm). It was XLarge (27mm), which
+        // left only 2.1mm between the knob and the blade switch and so no room
+        // for the type placard anywhere in that column. 22mm is the documented
+        // large-knob size for this plugin, so this is a return to the house
+        // standard rather than a concession to the placard.
+        addKnobWithShadow(this, createParamCentered<ShapetakerKnobVintageLarge>(centerPx("vca-knob", 35.560f, 17.814f), module, Chiaroscuro::VCA_PARAM));
 
         // Distortion type selector: analog blade switch with 6 positions
-        auto* selector = createParamCentered<ShapetakerBladeDistortionSelector>(centerPx("dist-type-select", 30.480f, 40.000f), module, Chiaroscuro::TYPE_PARAM);
+        auto* selector = createParamCentered<ShapetakerBladeDistortionSelector>(centerPx("dist-type-select", 35.560f, 40.000f), module, Chiaroscuro::TYPE_PARAM);
         selector->drawDetents = true;
         addParam(selector);
 
+        // Distortion type placard, riveted above the blade selector. Position
+        // AND size come from the marker ellipse (cx/cy and rx/ry), so it can be
+        // dragged and scaled in Inkscape; the marker is display:none, so unhide
+        // it in Object > Objects... to grab it on canvas.
+        //
+        // The placard is engraved once and never changes, but its speckle loop
+        // alone is 46 circles — around 250 nanovg calls a frame for a static
+        // image. A FramebufferWidget rasterises it once and blits thereafter;
+        // it is never marked dirty because nothing in it can change.
+        {
+            auto* placard = new ChiaroscuroTypePlacard();
+            std::string tag = parser.findTagForId("dist-type-placard");
+            float rx = LayoutHelper::PanelSVGParser::getAttr(
+                tag, "rx", ChiaroscuroTypePlacard::PLACARD_W_MM * 0.5f);
+            float ry = LayoutHelper::PanelSVGParser::getAttr(
+                tag, "ry", ChiaroscuroTypePlacard::PLACARD_H_MM * 0.5f);
+            placard->box.size = mm2px(Vec(rx * 2.f, ry * 2.f));
+            placard->box.pos = Vec(0.f, 0.f);
+
+            auto* placardFb = new widget::FramebufferWidget();
+            placardFb->box.size = placard->box.size;
+            placardFb->box.pos = centerPx("dist-type-placard", 35.560f, 42.663f)
+                                 .minus(placard->box.size.div(2.f));
+            placardFb->addChild(placard);
+            addChild(placardFb);
+        }
+
         // Toggle switches
-        addParam(createParamCentered<ShapetakerDarkToggleOffPos4>(centerPx("lin-lr-switch",  9.480f, 36.000f), module, Chiaroscuro::LINK_PARAM));
-        addParam(createParamCentered<ShapetakerDarkToggleOffPos4>(centerPx("lin-exp-switch", 51.480f, 36.000f), module, Chiaroscuro::RESPONSE_PARAM));
+        addParam(createParamCentered<ShapetakerDarkToggleOffPos4>(centerPx("lin-lr-switch",  10.560f, 36.000f), module, Chiaroscuro::LINK_PARAM));
+        addParam(createParamCentered<ShapetakerDarkToggleOffPos4>(centerPx("lin-exp-switch", 60.560f, 36.000f), module, Chiaroscuro::RESPONSE_PARAM));
 
         // Section knobs — Vintage SmallMedium (15mm)
-        addKnobWithShadow(createParamCentered<ShapetakerKnobVintageSmallMedium>(centerPx("dist-knob",  10.480f, 53.500f), module, Chiaroscuro::DIST_PARAM));
-        addKnobWithShadow(createParamCentered<ShapetakerKnobVintageSmallMedium>(centerPx("drive-knob", 30.480f, 53.500f), module, Chiaroscuro::DRIVE_PARAM));
-        addKnobWithShadow(createParamCentered<ShapetakerKnobVintageSmallMedium>(centerPx("mix-knob",   50.480f, 53.500f), module, Chiaroscuro::MIX_PARAM));
+        addKnobWithShadow(this, createParamCentered<ShapetakerKnobVintageSmallMedium>(centerPx("dist-knob",  10.560f, 53.500f), module, Chiaroscuro::DIST_PARAM));
+        addKnobWithShadow(this, createParamCentered<ShapetakerKnobVintageSmallMedium>(centerPx("drive-knob", 35.560f, 53.500f), module, Chiaroscuro::DRIVE_PARAM));
+        addKnobWithShadow(this, createParamCentered<ShapetakerKnobVintageSmallMedium>(centerPx("mix-knob",   60.560f, 53.500f), module, Chiaroscuro::MIX_PARAM));
 
         // Attenuverters
-        addKnobWithShadow(createParamCentered<ShapetakerAttenuverterOscilloscope>(centerPx("dist-atten",  10.480f, 70.500f), module, Chiaroscuro::DIST_ATT_PARAM));
-        addKnobWithShadow(createParamCentered<ShapetakerAttenuverterOscilloscope>(centerPx("drive-atten", 30.480f, 70.500f), module, Chiaroscuro::DRIVE_ATT_PARAM));
-        addKnobWithShadow(createParamCentered<ShapetakerAttenuverterOscilloscope>(centerPx("mix-atten",   50.480f, 70.500f), module, Chiaroscuro::MIX_ATT_PARAM));
+        addKnobWithShadow(this, createParamCentered<ShapetakerAttenuverterOscilloscope>(centerPx("dist-atten",  10.560f, 70.500f), module, Chiaroscuro::DIST_ATT_PARAM));
+        addKnobWithShadow(this, createParamCentered<ShapetakerAttenuverterOscilloscope>(centerPx("drive-atten", 35.560f, 70.500f), module, Chiaroscuro::DRIVE_ATT_PARAM));
+        addKnobWithShadow(this, createParamCentered<ShapetakerAttenuverterOscilloscope>(centerPx("mix-atten",   60.560f, 70.500f), module, Chiaroscuro::MIX_ATT_PARAM));
 
-        // CV inputs
-        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("vca-cv",             10.480f, 101.500f), module, Chiaroscuro::VCA_CV_INPUT));
-        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("dist-cv",            10.480f, 88.000f),  module, Chiaroscuro::DIST_CV_INPUT));
-        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("drive-cv",           30.480f, 88.000f),  module, Chiaroscuro::DRIVE_CV_INPUT));
-        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("dist-type-cv",       30.480f, 101.500f), module, Chiaroscuro::TYPE_CV_INPUT));
-        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("mix-cv",             50.480f, 88.000f),  module, Chiaroscuro::MIX_CV_INPUT));
-        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("sidechain-detect-cv",50.480f, 101.500f), module, Chiaroscuro::SIDECHAIN_INPUT));
+        // Contrast and stereo tilt. Both are bipolar with a centred rest
+        // position, so they wear the attenuverter knob.
+        addKnobWithShadow(this, createParamCentered<ShapetakerAttenuverterOscilloscope>(
+            centerPx("contrast-knob", 23.060f, 88.000f), module, Chiaroscuro::CONTRAST_PARAM));
+        addKnobWithShadow(this, createParamCentered<ShapetakerAttenuverterOscilloscope>(
+            centerPx("tilt-knob",     48.060f, 88.000f), module, Chiaroscuro::TILT_PARAM));
+
+        // CV inputs. DIST/DRIVE/MIX stay under their own columns; CONTRAST
+        // and TILT sit under their knobs, so the row fills all five slots.
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("dist-cv",      10.560f,  88.000f), module, Chiaroscuro::DIST_CV_INPUT));
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("drive-cv",     35.560f,  88.000f), module, Chiaroscuro::DRIVE_CV_INPUT));
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("mix-cv",       60.560f,  88.000f), module, Chiaroscuro::MIX_CV_INPUT));
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("vca-cv",              10.560f, 101.500f), module, Chiaroscuro::VCA_CV_INPUT));
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("contrast-cv",         23.060f, 101.500f), module, Chiaroscuro::CONTRAST_CV_INPUT));
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("dist-type-cv",        35.560f, 101.500f), module, Chiaroscuro::TYPE_CV_INPUT));
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("tilt-cv",             48.060f, 101.500f), module, Chiaroscuro::TILT_CV_INPUT));
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("sidechain-detect-cv", 60.560f, 101.500f), module, Chiaroscuro::SIDECHAIN_INPUT));
 
         // Audio I/O
-        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("audio-in-l",  10.480f, 114.500f), module, Chiaroscuro::AUDIO_L_INPUT));
-        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("audio-in-r",  23.813f, 114.500f), module, Chiaroscuro::AUDIO_R_INPUT));
-        addOutputWithHalo<ShapetakerBNCPort>(this, centerPx("audio-out-l", 37.147f, 114.500f), module, Chiaroscuro::AUDIO_L_OUTPUT);
-        addOutputWithHalo<ShapetakerBNCPort>(this, centerPx("audio-out-r", 50.480f, 114.500f), module, Chiaroscuro::AUDIO_R_OUTPUT);
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("audio-in-l",  10.560f, 114.500f), module, Chiaroscuro::AUDIO_L_INPUT));
+        addInput(createInputCentered<ShapetakerBNCPort>(centerPx("audio-in-r",  23.060f, 114.500f), module, Chiaroscuro::AUDIO_R_INPUT));
+        addOutputWithHalo<ShapetakerBNCPort>(this, centerPx("audio-out-l", 48.060f, 114.500f), module, Chiaroscuro::AUDIO_L_OUTPUT);
+        addOutputWithHalo<ShapetakerBNCPort>(this, centerPx("audio-out-r", 60.560f, 114.500f), module, Chiaroscuro::AUDIO_R_OUTPUT);
     }
 };
 

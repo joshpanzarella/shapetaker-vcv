@@ -1,7 +1,7 @@
 {
   "slug": "shapetaker",
   "name": "shapetaker",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "license": "GPL-3.0-or-later",
   "brand": "shapetaker",
   "author": "Josh Panzarella",
@@ -62,7 +62,7 @@
       "slug": "Recollect",
       "name": "Recollect",
       "description": "A/B gesture-memory, morphing, transform, and dedicated endpoint-output expander for Evocation",
-      "manualUrl": "https://github.com/joshpanzarella/shapetaker-vcv/blob/main/docs/manuals/Recollect.md",
+      "manualUrl": "https://shapetaker.com/modules/recollect",
       "tags": [
         "Expander",
         "Envelope generator",
@@ -72,7 +72,7 @@
     {
       "slug": "Specula",
       "name": "Specula",
-      "description": "A dual VU meter.",
+      "description": "Dual vintage VU meter with analog ballistics and transparent pass-through",
       "manualUrl": "https://shapetaker.com/modules/specula",
       "tags": [
         "Utility",
@@ -84,7 +84,7 @@
       "slug": "UtilityPanel",
       "name": "Utility Panel",
       "description": "Resizable blank utility panel with Shapetaker leather background finish.",
-      "manualUrl": "https://github.com/joshpanzarella/shapetaker-vcv/blob/main/docs/manuals/UtilityPanel.md",
+      "manualUrl": "https://shapetaker.com/modules/utilitypanel",
       "tags": [
         "Utility",
         "Blank"

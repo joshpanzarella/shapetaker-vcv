@@ -714,6 +714,18 @@ private:
     std::string svgPath;
     float* screenBrightness = nullptr;
 
+    // What the meter shows with no module behind it — the module browser and
+    // the library thumbnail. Both used to fall back to "no pointer, no light":
+    // screen brightness defaulted to 1.0, which is the fully lit cream card,
+    // and the needle was skipped entirely. The result was a pale blank dial
+    // that looks nothing like the module you get when you drag it out.
+    //
+    // Brightness defaults to 0 to match a freshly added Specula, whose own
+    // meterScreenBrightness starts at 0 (dark card). A host that wants
+    // something else sets it.
+    float previewScreenBrightness = 0.f;
+    float previewLevel = 0.f;
+
     // Where the lamp is. Everything directional agrees with this: the vignette
     // opposite it, the needle's shadow away from it, the sheen on the glass
     // toward it. One constant so they cannot drift apart and start reading as
@@ -746,6 +758,12 @@ public:
         screenBrightness = brightness;
     }
 
+    // Only consulted when there is no module: see previewScreenBrightness.
+    void setPreview(float level, float brightness) {
+        previewLevel = level;
+        previewScreenBrightness = brightness;
+    }
+
     void draw(const DrawArgs& args) override {
         // Draw the vintage VU meter SVG face (always, including module browser).
         std::shared_ptr<window::Svg> svg = APP->window->loadSvg(svgPath);
@@ -771,6 +789,8 @@ public:
         if (module && lightId >= 0 && lightId < (int)module->lights.size()) {
             float value = clamp(module->lights[lightId].getBrightness(), 0.f, 1.f);
             drawVUNeedle(args, value);
+        } else if (!module) {
+            drawVUNeedle(args, clamp(previewLevel, 0.f, 1.f));
         }
 
         drawGlass(args);
@@ -778,7 +798,8 @@ public:
 private:
 
     float getScreenBrightness() const {
-        return screenBrightness ? clamp(*screenBrightness, 0.f, 1.f) : 1.f;
+        return screenBrightness ? clamp(*screenBrightness, 0.f, 1.f)
+                                : clamp(previewScreenBrightness, 0.f, 1.f);
     }
 
     // ---- geometry ---------------------------------------------------------

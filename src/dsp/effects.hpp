@@ -23,7 +23,14 @@ private:
     float envelope = 0.0f;
     float attack_coeff = 0.0f;
     float release_coeff = 0.0f;
-    
+
+    // Excursion-from-zero tracker. See process().
+    float span_high = 0.0f;    // decaying maximum, never below zero
+    float span_low = 0.0f;     // decaying minimum, never above zero
+    float span_decay = 0.0f;
+    static constexpr float SPAN_DECAY_S = 0.060f;
+    static constexpr float FULL_SCALE_SPAN_V = 10.0f;
+
     // Internal sample rate tracking
     float sample_rate = 44100.0f;
     
@@ -45,16 +52,39 @@ public:
         // Clamp coefficients to prevent instability
         attack_coeff = rack::math::clamp(attack_coeff, 0.0f, 0.999f);
         release_coeff = rack::math::clamp(release_coeff, 0.0f, 0.999f);
+
+        span_decay = 1.0f - expf(-1.0f / std::max(SPAN_DECAY_S * sample_rate, 1.0f));
     }
     
     /**
-     * Process a single sample through the envelope follower
-     * @param input Input signal sample (should be pre-scaled to 0.0-1.0 range)
+     * Process one sample of the raw sidechain signal.
+     *
+     * A sidechain jack has to accept two kinds of signal that carry their level
+     * completely differently: audio, which swings symmetrically about zero, and
+     * an envelope or gate, which sits entirely on one side of it. Rectifying
+     * and dividing by one constant cannot serve both — scaled for CV, a +/-5 V
+     * drum bus only ever reached half scale, so Ducking could not duck past
+     * halfway; scaled for audio, the top half of a 0-10 V envelope clamped flat
+     * and an ADSR's decay did nothing.
+     *
+     * Measuring the signal's excursion from zero serves both with no mode
+     * switch and nothing for the user to know: peak-to-peak for something
+     * bipolar, peak-to-baseline for something unipolar. A +/-5 V sine and a
+     * 10 V envelope both span 10 V and both read full scale, and a unipolar
+     * input reads exactly what it read before this existed.
+     *
+     * The tracker also ripples far less than plain rectification did (a
+     * rectified sine ripples 100%), so the follower behind it has an easier
+     * job, not a harder one.
+     *
+     * @param volts Raw sidechain voltage
      * @return Current envelope value (0.0 - 1.0)
      */
-    float process(float input) {
-        // Caller (Chiaroscuro) already delivers input in [0, 1]; skip redundant abs/clamp.
-        float target = input;
+    float process(float volts) {
+        // Both bounds decay toward zero, so high stays >= 0 and low stays <= 0.
+        span_high = (volts >= span_high) ? volts : span_high - span_high * span_decay;
+        span_low  = (volts <= span_low)  ? volts : span_low  - span_low  * span_decay;
+        float target = rack::math::clamp((span_high - span_low) / FULL_SCALE_SPAN_V, 0.0f, 1.0f);
 
         if (target > envelope) {
             // Attack phase - rising envelope
@@ -76,25 +106,12 @@ public:
     }
     
     /**
-     * Get the current envelope value without processing new input
-     * @return Current envelope level
-     */
-    float getEnvelope() const { 
-        return envelope; 
-    }
-    
-    /**
      * Reset the envelope to zero (useful for initialization)
      */
     void reset() {
         envelope = 0.0f;
-    }
-    
-    /**
-     * Get the current sample rate
-     */
-    float getSampleRate() const {
-        return sample_rate;
+        span_high = 0.0f;
+        span_low = 0.0f;
     }
 };
 
@@ -149,10 +166,23 @@ private:
     // Dither noise generator state for bit crush
     unsigned int ditherSeed = 1;
 
-    // Previous fold-map input, for the ADAA secant in waveFold()
+    // Previous fold-map input, for the ADAA secant in waveFold(), plus the
+    // antiderivative already evaluated there and the morph weight it was
+    // evaluated at. foldMapInt() costs a cosine, and the secant needs it at
+    // both ends of the segment; the far end is last sample's near end, so
+    // caching it halves the folder's transcendental count whenever the morph
+    // weight is holding still. The weight is part of the key because a moving
+    // DIST must never mix two different maps into one difference.
     float foldXPrev = 0.f;
-    // Previous post-gain clipper input, for the ADAA secant in hardClip()
+    float foldIntPrev = 0.f;
+    float foldTPrev = -1.f;   // impossible weight: forces a recompute on the first sample
+    // Same idea for the post-gain clipper in hardClip(). Its antiderivative is
+    // piecewise polynomial rather than transcendental, but the shape depends on
+    // four DIST-derived terms, so the cache is keyed on the one they all
+    // follow.
     float clipUPrev = 0.f;
+    float clipIntPrev = 0.f;
+    float clipAmountPrev = -1.f;
     static constexpr float CLIP_ADAA_EPS = 1e-4f;
 
     // How much of the pre/de-emphasis pair the wavefolder gets. See process().
@@ -228,18 +258,18 @@ public:
      * frequency, so tracking them against a fixed set of tones would be
      * precision without accuracy.
      */
-    static inline float outputTrim(Type type, float drive) {
+    static inline float outputTrim(Type type, float amount) {
         switch (type) {
             case HARD_CLIP:
-                return 0.8474f + drive * (-0.1306f) + drive * drive * (+0.1215f);
+                return 0.8474f + amount * (-0.1306f) + amount * amount * (+0.1215f);
             case TUBE_SAT:
-                return 1.0593f + drive * (-0.2649f) + drive * drive * (+0.2331f);
+                return 1.0593f + amount * (-0.2649f) + amount * amount * (+0.2331f);
             case WAVE_FOLD:
-                return 1.2175f + drive * (+0.2933f) + drive * drive * (+0.1184f);
+                return 1.2175f + amount * (+0.2933f) + amount * amount * (+0.1184f);
             case BIT_CRUSH:
-                return 1.0588f + drive * (+0.0792f) + drive * drive * (-0.2135f);
+                return 1.0588f + amount * (+0.0792f) + amount * amount * (-0.2135f);
             case RING_MOD:
-                return 1.9424f + drive * (-0.9498f) + drive * drive * (+0.0024f);
+                return 1.9424f + amount * (-0.9498f) + amount * amount * (+0.0024f);
             default:
                 return 1.0f;
         }
@@ -265,22 +295,31 @@ public:
         preEmph_lp = 0.0f;
         deEmph_lp = 0.0f;
         foldXPrev = 0.0f;
+        foldIntPrev = 0.0f;
+        foldTPrev = -1.0f;
         clipUPrev = 0.0f;
+        clipIntPrev = 0.0f;
+        clipAmountPrev = -1.0f;
     }
     
     /**
-     * Process audio through the selected distortion algorithm
-     * @param input Input audio sample (-10V to +10V typical)
-     * @param drive Distortion amount (0.0 - 1.0)
-     * @param type Distortion algorithm to use
+     * Process audio through the selected distortion algorithm.
+     *
+     * `amount` is Chiaroscuro's DIST control, not its DRIVE control: it opens
+     * the topology up (fold count, bit depth, carrier frequency, knee width).
+     * DRIVE is pre-gain and is applied by the caller before `input` gets here.
+     *
+     * @param input  Input audio sample, normalized so +/-1 is nominal level
+     * @param amount Distortion depth (0.0 - 1.0)
+     * @param type   Distortion algorithm to use
      * @return Processed audio sample
      */
-    float process(float input, float drive, Type type) {
-        drive = rack::math::clamp(drive, 0.0f, 1.0f);
+    float process(float input, float amount, Type type) {
+        amount = rack::math::clamp(amount, 0.0f, 1.0f);
 
-        // If drive is negligible, return a truly transparent signal. Still update
-        // internal state so raising drive from zero does not start from stale filters.
-        if (drive < 0.0001f) {
+        // At negligible depth, return a truly transparent signal. Still update
+        // internal state so opening up from zero does not start from stale filters.
+        if (amount < 0.0001f) {
             sagEnv *= 0.999f;
             dcBlock(input);
             dcBlockOut(input);
@@ -300,26 +339,26 @@ public:
         // It spent exactly the headroom the ADAA in waveFold() buys. Every
         // other topology clips or quantises rather than folding, so the boost
         // costs them nothing and they keep it.
-        const float emphDrive = drive * emphasisScale(type);
-        float emphasized = preEmphasis(clean, emphDrive);
+        const float emphAmount = amount * emphasisScale(type);
+        float emphasized = preEmphasis(clean, emphAmount);
 
         // Apply distortion algorithm
         float distorted;
         switch(type) {
             case HARD_CLIP:
-                distorted = hardClip(emphasized, drive);
+                distorted = hardClip(emphasized, amount);
                 break;
             case WAVE_FOLD:
-                distorted = waveFold(emphasized, drive);
+                distorted = waveFold(emphasized, amount);
                 break;
             case BIT_CRUSH:
-                distorted = bitCrush(emphasized, drive);
+                distorted = bitCrush(emphasized, amount);
                 break;
             case RING_MOD:
-                distorted = ringMod(emphasized, drive);
+                distorted = ringMod(emphasized, amount);
                 break;
             case TUBE_SAT:
-                distorted = tubeSat(emphasized, drive);
+                distorted = tubeSat(emphasized, amount);
                 break;
             default:
                 distorted = emphasized;
@@ -331,30 +370,14 @@ public:
         // De-emphasis: cut highs after distortion to compensate for
         // pre-emphasis. Must use the same scaled drive or the pair stops
         // mirroring and the type's tonal balance shifts.
-        float deemphasized = deEmphasis(centered, emphDrive);
+        float deemphasized = deEmphasis(centered, emphAmount);
 
         // Per-topology output trim. Note this sits after the early transparent
         // return above, so a bypassed engine is still bit-transparent, and
         // Chiaroscuro's own dry/wet onset crossfade covers the same drive span
         // over which the trim first applies, so there is no step at the
         // threshold.
-        return deemphasized * outputTrim(type, drive);
-    }
-    
-    /**
-     * Get the name of a distortion type
-     * @param type Distortion type enum
-     * @return Human-readable name
-     */
-    static const char* getTypeName(Type type) {
-        switch(type) {
-            case HARD_CLIP: return "Hard Clip";
-            case TUBE_SAT: return "Tube Sat";
-            case WAVE_FOLD: return "Wave Fold";
-            case BIT_CRUSH: return "Bit Crush";
-            case RING_MOD: return "Ring Mod";
-            default: return "Unknown";
-        }
+        return deemphasized * outputTrim(type, amount);
     }
     
 private:
@@ -400,16 +423,16 @@ private:
 
     // Pre-emphasis: boost highs before distortion (2.5 kHz shelf, up to +6 dB).
     // alpha is precomputed in setSampleRate() — no expf() per sample.
-    float preEmphasis(float input, float drive) {
-        float boost = 1.0f + drive;
+    float preEmphasis(float input, float amount) {
+        float boost = 1.0f + amount;
         preEmph_lp += preEmphAlpha * (input - preEmph_lp);
         float highpass = input - preEmph_lp;
         return input + highpass * (boost - 1.0f);
     }
 
     // De-emphasis: mirror cut after distortion to restore spectral balance.
-    float deEmphasis(float input, float drive) {
-        float boost = 1.0f + drive;
+    float deEmphasis(float input, float amount) {
+        float boost = 1.0f + amount;
         deEmph_lp += preEmphAlpha * (input - deEmph_lp);
         float highpass = input - deEmph_lp;
         return input - highpass * (1.0f - 1.0f / boost);
@@ -567,7 +590,7 @@ private:
      * shape and its antiderivative are piecewise polynomials here, so the
      * antiderivative is exact and costs no transcendentals.
      */
-    float hardClip(float input, float drive) {
+    float hardClip(float input, float amount) {
         // A knee-primary voicing was tried here to spread the knob's usable
         // range and measured worse on both counts, so this is the original
         // mapping. Holding threshold at unity while sweeping the knee narrow
@@ -578,24 +601,30 @@ private:
         // the clipper completely linear for quiet sources (THD below -140 dB at
         // a 0.15 input) — the shrinking threshold below is what lets a quiet
         // signal reach the rail at all.
-        float gain = 1.0f + drive * 18.0f;
-        float threshold = std::max(1.0f - drive * 0.7f, 0.15f);
+        float gain = 1.0f + amount * 18.0f;
+        float threshold = std::max(1.0f - amount * 0.7f, 0.15f);
         // Knee is always well clear of zero (>= 0.15 * 0.15), so the divisions
         // by knee below are safe.
-        float knee = threshold * (0.6f - 0.45f * drive);
+        float knee = threshold * (0.6f - 0.45f * amount);
         float a = threshold - knee;
         float b = threshold + knee;
 
         float u = input * gain;
+        float intPrev = (amount == clipAmountPrev)
+            ? clipIntPrev
+            : clipShapeInt(clipUPrev, a, b, knee, threshold);
+        float intNow = clipShapeInt(u, a, b, knee, threshold);
+
         float du = u - clipUPrev;
         float shaped;
         if (fabsf(du) < CLIP_ADAA_EPS) {
             shaped = clipShape(0.5f * (u + clipUPrev), a, b, knee, threshold);
         } else {
-            shaped = (clipShapeInt(u, a, b, knee, threshold)
-                    - clipShapeInt(clipUPrev, a, b, knee, threshold)) / du;
+            shaped = (intNow - intPrev) / du;
         }
         clipUPrev = u;
+        clipIntPrev = intNow;
+        clipAmountPrev = amount;
 
         // Normalize
         return shaped / threshold;
@@ -614,13 +643,13 @@ private:
      * clipper pinned that clipper to a constant rail whenever the input was too
      * small to swing the fold through zero. Nothing needs it now.
      */
-    float waveFold(float input, float drive) {
-        float gain = 1.0f + drive * drive * FOLD_GAIN;
-        float bias = drive * 0.35f;
+    float waveFold(float input, float amount) {
+        float gain = 1.0f + amount * amount * FOLD_GAIN;
+        float bias = amount * 0.35f;
         float x = input * gain + bias;
         // Both maps have period 4 and matching extrema, so the crossfade only
         // changes the tip shape, not the fold positions.
-        float t = rack::math::clamp(0.65f - 0.4f * drive, 0.0f, 1.0f);
+        float t = rack::math::clamp(0.65f - 0.4f * amount, 0.0f, 1.0f);
 
         // First-order ADAA. Point-sampling this map is what made WAVE_FOLD the
         // dirtiest topology by a wide margin: at full drive the input crosses
@@ -634,6 +663,9 @@ private:
         // Both antiderivatives are recomputed each sample from the *current*
         // map rather than caching the previous sample's value, so a moving drive
         // cannot mix two different maps into one difference.
+        float intPrev = (t == foldTPrev) ? foldIntPrev : foldMapInt(foldXPrev, t);
+        float intNow = foldMapInt(x, t);
+
         float folded;
         float dx = x - foldXPrev;
         if (fabsf(dx) < FOLD_ADAA_EPS) {
@@ -641,9 +673,11 @@ private:
             // fall back to the midpoint value.
             folded = foldMap(0.5f * (x + foldXPrev), t);
         } else {
-            folded = (foldMapInt(x, t) - foldMapInt(foldXPrev, t)) / dx;
+            folded = (intNow - intPrev) / dx;
         }
         foldXPrev = x;
+        foldIntPrev = intNow;
+        foldTPrev = t;
 
         // Light glue saturation; outer DC blocker removes the bias offset. The
         // tanh stays outside the ADAA: tanh(F(x)) has no closed-form
@@ -657,9 +691,11 @@ private:
      * The hold interval jitters at higher drives so the decimation grinds
      * instead of ringing at one fixed frequency.
      */
-    float bitCrush(float input, float drive) {
-        float bits = rack::math::crossfade(16.0f, 3.0f, drive);
-        float scale = std::pow(2.0f, bits - 1.0f);
+    float bitCrush(float input, float amount) {
+        float bits = rack::math::crossfade(16.0f, 3.0f, amount);
+        // exp2, not pow(2, x): this runs once per engine call, which is up to
+        // eight times per host sample per stereo side per voice.
+        float scale = std::exp2(bits - 1.0f);
 
         // Dither
         float ditherAmt = 1.0f / scale;
@@ -673,8 +709,8 @@ private:
             crushCounter = 0;
             crushSample = quantized;
             // Choose the next hold interval, jittered by up to ±40% at full drive
-            float hold = (1.0f + drive * drive * 48.0f) * (float)rateScale;
-            hold *= 1.0f + dither() * 0.8f * drive;
+            float hold = (1.0f + amount * amount * 48.0f) * (float)rateScale;
+            hold *= 1.0f + dither() * 0.8f * amount;
             crushHold = std::max(1, (int)hold);
         }
 
@@ -685,9 +721,9 @@ private:
     // Frequency: 20 Hz at drive=0, ~2 kHz at drive=1. The square component
     // is polyBLEP band-limited so the top of the sweep shimmers instead of
     // spraying inharmonic alias tones.
-    float ringMod(float input, float drive) {
-        // std::pow(100, drive) == 2^(drive * log2(100)) == 2^(drive * 6.64386)
-        float freq = 20.0f * rack::dsp::exp2_taylor5(drive * 6.64386f);
+    float ringMod(float input, float amount) {
+        // std::pow(100, amount) == 2^(amount * log2(100)) == 2^(amount * 6.64386)
+        float freq = 20.0f * rack::dsp::exp2_taylor5(amount * 6.64386f);
         float dt = freq / sample_rate;
         phase += dt;   // phase in cycles [0, 1)
         if (phase >= 1.0f) phase -= 1.0f;
@@ -695,9 +731,9 @@ private:
         float tri = 2.0f * std::abs(2.0f * (phase - 0.5f)) - 1.0f;
 
         float carrier;
-        if (drive < 0.5f) {
+        if (amount < 0.5f) {
             float sine = fastSin2Pi(phase);
-            carrier = rack::math::crossfade(sine, tri, drive * 2.0f);
+            carrier = rack::math::crossfade(sine, tri, amount * 2.0f);
         } else {
             float sq = phase < 0.5f ? 1.0f : -1.0f;
             // Band-limit both square edges (rising at 0, falling at 0.5)
@@ -711,11 +747,11 @@ private:
             } else if (phase > 0.5f - dt && phase < 0.5f) {
                 sq -= polyBlep((phase - 0.5f) / dt);
             }
-            carrier = rack::math::crossfade(tri, sq, (drive - 0.5f) * 2.0f);
+            carrier = rack::math::crossfade(tri, sq, (amount - 0.5f) * 2.0f);
         }
 
         float modulated = input * carrier;
-        return fastTanh(modulated * (1.0f + drive * 2.0f));
+        return fastTanh(modulated * (1.0f + amount * 2.0f));
     }
 
     /**
@@ -726,10 +762,10 @@ private:
      * envelope on the first stage eases gain and deepens bias on hot
      * passages, so sustained material breathes instead of sitting still.
      */
-    float tubeSat(float input, float drive) {
+    float tubeSat(float input, float amount) {
         // Sag eases input gain by up to ~25% and pushes bias when hot
-        float sagGain = 1.0f / (1.0f + 0.35f * drive * sagEnv);
-        float gain = (1.0f + drive * 14.0f) * sagGain;
+        float sagGain = 1.0f / (1.0f + 0.35f * amount * sagEnv);
+        float gain = (1.0f + amount * 14.0f) * sagGain;
         // Bias is a fraction of the *driven* amplitude, not an absolute offset.
         //
         // This is what keeps TUBE_SAT distinguishable from HARD_CLIP when both
@@ -745,7 +781,7 @@ private:
         // bias applied before saturation. An absolute 0.3 was swamped once the
         // post-gain signal reached ~42, shifting the zero crossing under 1%.
         // Scaling with gain makes the duty shift level-independent.
-        float bias = drive * (TUBE_BIAS_FRAC + TUBE_BIAS_SAG * sagEnv) * gain;
+        float bias = amount * (TUBE_BIAS_FRAC + TUBE_BIAS_SAG * sagEnv) * gain;
 
         float s1 = tubeStage(input * gain, bias);
 

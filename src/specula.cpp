@@ -32,10 +32,25 @@ struct Specula : Module {
     // Lamp off by default. The dial still reads at 0: the card goes dark and
     // the printed scale crosses to its pale ink, which is the whole point of
     // the crossfade in VintageVUMeterWidget. Turn it up in the context menu.
-    float meterScreenBrightness = 0.f;
+    // Named so the module browser preview can match it without constructing a
+    // Specula just to read the default off one.
+    static constexpr float DEFAULT_METER_SCREEN_BRIGHTNESS = 0.f;
+    float meterScreenBrightness = DEFAULT_METER_SCREEN_BRIGHTNESS;
 
     Specula() {
         config(NUM_PARAMS, NUM_INPUTS, NUM_OUTPUTS, NUM_LIGHTS);
+        shapetaker::ParameterHelper::configAudioInput(this, LEFT_INPUT, "left");
+        shapetaker::ParameterHelper::configAudioInput(this, RIGHT_INPUT, "right");
+        shapetaker::ParameterHelper::configAudioOutput(this, LEFT_OUTPUT, "left thru");
+        shapetaker::ParameterHelper::configAudioOutput(this, RIGHT_OUTPUT, "right thru");
+
+        // The meter is inline and passive, so bypassing it has to leave the
+        // signal alone. Without these two routes Rack drops the outputs to
+        // silence on bypass, which for a module whose entire job is to not
+        // touch the audio is the one behaviour it must never have.
+        configBypass(LEFT_INPUT, LEFT_OUTPUT);
+        configBypass(RIGHT_INPUT, RIGHT_OUTPUT);
+
         vuMeterLeft.mode = dsp::VuMeter2::PEAK;
         vuMeterRight.mode = dsp::VuMeter2::PEAK;
         // Slower ballistic response for analog-style needle movement.
@@ -145,7 +160,7 @@ public:
     }
 };
 
-struct SpeculaWidget : ModuleWidget {
+struct SpeculaWidget : ShapetakerModuleWidget {
     // The brass ring clamping the meter into the panel cutout, in the same
     // recipe as the Campanile screen and the Clairaudient/Involution bezels: a
     // cast shadow on the leather, a body lit from the top left, a catch light
@@ -234,54 +249,6 @@ struct SpeculaWidget : ModuleWidget {
         }
     };
 
-    // Match the uniform Clairaudient/Tessellation/Transmutation/Torsion leather treatment
-    void draw(const DrawArgs& args) override {
-        std::shared_ptr<Image> bg = panelBackgroundImage();
-        if (bg) {
-            // Keep leather grain density consistent across panel widths via fixed-height tiling.
-            constexpr float inset = 2.0f;
-            constexpr float textureAspect = 2048.f / 3238.f;  // panel_background.png
-            float tileH = box.size.y + inset * 2.f;
-            float tileW = tileH * textureAspect;
-            float x = -inset;
-            float y = -inset;
-
-            nvgSave(args.vg);
-
-            // Base tile pass
-            nvgBeginPath(args.vg);
-            nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
-            NVGpaint paintA = nvgImagePattern(args.vg, x, y, tileW, tileH, 0.f, bg->handle, 1.0f);
-            nvgFillPaint(args.vg, paintA);
-            nvgFill(args.vg);
-
-            // Offset low-opacity pass to soften seam visibility
-            nvgBeginPath(args.vg);
-            nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
-            NVGpaint paintB = nvgImagePattern(args.vg, x + tileW * 0.5f, y, tileW, tileH, 0.f, bg->handle, 0.35f);
-            nvgFillPaint(args.vg, paintB);
-            nvgFill(args.vg);
-
-            // Slight darkening to match existing module tone
-            nvgBeginPath(args.vg);
-            nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
-            nvgFillColor(args.vg, nvgRGBA(0, 0, 0, 18));
-            nvgFill(args.vg);
-
-            nvgRestore(args.vg);
-        }
-        ModuleWidget::draw(args);
-
-        // Draw a black inner frame to fully mask any edge tinting
-        constexpr float frame = 1.0f;
-        nvgBeginPath(args.vg);
-        nvgRect(args.vg, 0.f, 0.f, box.size.x, box.size.y);
-        nvgRect(args.vg, frame, frame, box.size.x - 2.f * frame, box.size.y - 2.f * frame);
-        nvgPathWinding(args.vg, NVG_HOLE);
-        nvgFillColor(args.vg, nvgRGB(0, 0, 0));
-        nvgFill(args.vg);
-    }
-
     SpeculaWidget(Specula* module) {
         setModule(module);
         setPanel(createPanel(asset::plugin(pluginInstance, "res/panels/Specula.svg")));
@@ -326,11 +293,22 @@ struct SpeculaWidget : ModuleWidget {
             addChild(frame);
         };
 
-        auto addMeter = [&](const Rect& meterRect, int lightId) {
+        // Needle positions for the module browser only, where there is no
+        // module to read a level from. Slightly under 0 VU and a little apart,
+        // so the pair reads as a stereo meter doing its job rather than as two
+        // needles parked identically. 0.5 is 0 VU; 1.0 is +3.
+        constexpr float kPreviewLeftLevel = 0.42f;
+        constexpr float kPreviewRightLevel = 0.34f;
+
+        auto addMeter = [&](const Rect& meterRect, int lightId, float previewLevel) {
             auto* meter = new shapetaker::ui::VintageVUMeterWidget(
                 module, lightId, asset::plugin(pluginInstance, "res/meters/vintage_vu.svg"));
             if (module) {
                 meter->setScreenBrightnessPointer(&module->meterScreenBrightness);
+            } else {
+                // Matches this module's own default so the browser shows the
+                // dark screen you actually get, not the lit cream card.
+                meter->setPreview(previewLevel, Specula::DEFAULT_METER_SCREEN_BRIGHTNESS);
             }
             meter->box.size = mm2px(meterRect.size);
             meter->box.pos = mm2px(meterRect.pos);
@@ -338,8 +316,8 @@ struct SpeculaWidget : ModuleWidget {
             addMeterBezel(meterRect);
         };
 
-        addMeter(leftMeterRect, Specula::LEFT_VU_LIGHT);
-        addMeter(rightMeterRect, Specula::RIGHT_VU_LIGHT);
+        addMeter(leftMeterRect, Specula::LEFT_VU_LIGHT, kPreviewLeftLevel);
+        addMeter(rightMeterRect, Specula::RIGHT_VU_LIGHT, kPreviewRightLevel);
 
         // Use SVG positioning for inputs and outputs
         addInput(createInputCentered<ShapetakerBNCPort>(centerPx("left_input", 9.3099117f, 114.5f), module, Specula::LEFT_INPUT));

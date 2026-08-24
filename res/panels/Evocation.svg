@@ -364,9 +364,9 @@
    inkscape:pagecheckerboard="0"
    inkscape:deskcolor="#505050"
    inkscape:document-units="mm"
-   inkscape:zoom="6.1055393"
-   inkscape:cx="367.45321"
-   inkscape:cy="427.97202"
+   inkscape:zoom="4.3753653"
+   inkscape:cx="278.37676"
+   inkscape:cy="147.87337"
    inkscape:window-width="1800"
    inkscape:window-height="1102"
    inkscape:window-x="0"
@@ -569,18 +569,6 @@
    rx="2.809"
    ry="2.8089254"
    inkscape:label="env1-gate" /><circle
-   style="display:none;fill:#000000;fill-opacity:1;fill-rule:evenodd;stroke:none;stroke-width:0.612208;stroke-linecap:round;stroke-opacity:1;paint-order:fill markers stroke"
-   id="invert-led"
-   cx="50.915287"
-   cy="37.85593"
-   inkscape:label="invert-sw"
-   r="4.5" /><circle
-   style="display:none;fill:#000000;fill-opacity:1;fill-rule:evenodd;stroke:none;stroke-width:0.612208;stroke-linecap:round;stroke-opacity:1;paint-order:fill markers stroke"
-   id="loop-led"
-   cx="89.39151"
-   cy="37.85593"
-   inkscape:label="loop-led"
-   r="4.5" /><circle
    style="display:none;fill:#ff0000;fill-opacity:1;fill-rule:evenodd;stroke:none;stroke-width:0.510173;stroke-linecap:round;stroke-opacity:1;paint-order:fill markers stroke"
    id="env-phase-offset"
    cx="89.39151"
@@ -602,13 +590,13 @@
    style="display:none;fill:#ff00ff;fill-opacity:1;fill-rule:evenodd;stroke:none;stroke-width:0.2;stroke-linecap:round;stroke-opacity:1;paint-order:fill markers stroke"
    id="invert-status-led"
    cx="58.991001"
-   cy="38.160782"
+   cy="39.087048"
    inkscape:label="invert-status-led"
    r="1" /><circle
    style="display:none;fill:#00ffdc;fill-opacity:1;fill-rule:evenodd;stroke:none;stroke-width:0.2;stroke-linecap:round;stroke-opacity:1;paint-order:fill markers stroke"
    id="loop-status-led"
    cx="81.288002"
-   cy="38.160782"
+   cy="39.087048"
    inkscape:label="loop-status-led"
    r="1" />
 

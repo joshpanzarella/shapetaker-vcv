@@ -124,6 +124,11 @@ struct Recollect : Module {
     std::array<float, EVOCATION_EXPANDER_TABLE_SIZE> currentSource = {};
     float currentSourceDuration = 2.f;
     bool currentSourceValid = false;
+    // Recollect is inert while the parent is in ADSR mode: it neither captures
+    // nor feeds playback. The screen dims to say so. Distinct from
+    // !currentSourceValid, which is also true in Gesture mode before anything
+    // has been recorded — a perfectly live state.
+    bool parentInAdsrMode = false;
     bool sourceBaselineEstablished = false;
     std::uint32_t lastSourceRevision = 0;
     int64_t connectedEvocationId = -1;
@@ -214,10 +219,6 @@ struct Recollect : Module {
         smoothControlCache = transform.smooth;
         simplifyControlCache = transform.simplify;
         controlsNeedSync = false;
-    }
-
-    void markMemoryDirty(int memory) {
-        memories[clamp(memory, 0, 1)].dirty = true;
     }
 
     void markResponseChanged() {
@@ -508,6 +509,7 @@ struct Recollect : Module {
             connectedEvocationId = -1;
             sourceBaselineEstablished = false;
             currentSourceValid = false;
+            parentInAdsrMode = false;
             playbackChannels = 1;
             playbackActive.fill(0);
             return;
@@ -531,6 +533,7 @@ struct Recollect : Module {
         }
 
         oledTheme = clamp(static_cast<int>(message->oledTheme), 0, 3);
+        parentInAdsrMode = message->parentInAdsrMode != 0;
         playbackChannels = clamp(static_cast<int>(message->playbackChannels),
             1, shapetaker::EVOCATION_EXPANDER_MAX_CHANNELS);
         for (int channel = 0; channel < shapetaker::EVOCATION_EXPANDER_MAX_CHANNELS; ++channel) {
@@ -634,10 +637,18 @@ struct Recollect : Module {
         effectiveMorph = clamp(morph, 0.f, 1.f);
 
         // Full for the memory on screen, a clear half for the one armed to
-        // receive the next take, embers for neither.
+        // receive the next take, dark for neither.
+        //
+        // These are NOT the brightnesses you see. ShapetakerWhiteMomentaryLight
+        // multiplies by lightGain (1.55) and then raises the result to 0.68,
+        // a curve that lifts low values hard. The old 0.45 "half" drew at 0.78
+        // alpha and the old 0.08 "ember" drew at 0.24, so the armed lamp looked
+        // lit and the idle one never looked off. 0.17 lands on 0.40 alpha and
+        // reads as genuinely half. Re-derive these if that widget's curve or
+        // gain ever changes.
         for (int m = 0; m < 2; ++m) {
             const float lamp = (selectedMemory == m) ? 1.f
-                             : (armedMemory == m) ? 0.45f : 0.08f;
+                             : (armedMemory == m) ? 0.17f : 0.f;
             lights[SELECT_A_LIGHT + m].setBrightness(lamp);
         }
         lights[REVERSE_LIGHT].setBrightness(selected.transform.reverse ? 1.f : 0.f);
@@ -792,6 +803,7 @@ struct Recollect : Module {
         selectedMemory = 0;
         armedMemory = 0;
         currentSourceValid = false;
+        parentInAdsrMode = false;
         sourceBaselineEstablished = false;
         lastSourceRevision = 0;
         controlsNeedSync = true;
@@ -1073,7 +1085,28 @@ struct RecollectDisplay : FramebufferWidget {
                         from.a + (to.a - from.a) * t);
     }
 
+    // Wraps drawScreen() so the ADSR scrim lands on every path through it —
+    // it has three early returns (unattached, lock notice, empty), and patching
+    // the overlay into each one is how one of them ends up missing it.
     void draw(const DrawArgs& args) override {
+        drawScreen(args);
+        if (!module || !module->parentInAdsrMode)
+            return;
+
+        // Recollect does nothing in ADSR mode. Dimming the screen is the whole
+        // signal: the contents stay legible, so it reads as "standing by"
+        // rather than as a fault.
+        constexpr float inset = 3.f;
+        nvgSave(args.vg);
+        nvgBeginPath(args.vg);
+        nvgRect(args.vg, inset, inset,
+                box.size.x - inset * 2.f, box.size.y - inset * 2.f);
+        nvgFillColor(args.vg, nvgRGBA(0, 0, 0, 165));
+        nvgFill(args.vg);
+        nvgRestore(args.vg);
+    }
+
+    void drawScreen(const DrawArgs& args) {
         Widget::draw(args);
         ensureFont();
         const int theme = module ? module->oledTheme : 0;
@@ -1245,21 +1278,34 @@ struct RecollectDisplay : FramebufferWidget {
         drawMorphShare(bLabelLeft, bValueRight, "B", bPercent, inkB, b.valid);
 
         // The graph is bounded by the two text blocks, not by round numbers.
-        // Above: the REC / morph readouts end at y=20. Below: the transform
-        // status line is drawn bottom-aligned at h-7 in an 8px face, so its em
-        // box starts at h-15 — the old bottom of h-34 put the zero line three
-        // pixels INSIDE that text.
-        constexpr float kGraphTop = 24.f;
+        // Above: the header row is top-aligned at y=8 in a 9px face, so its em
+        // box ends at y=17; 19 puts the full-scale rule ~3px under it, the same
+        // gap Evocation leaves between its performance row and its 10V line
+        // (text ends 13.5, graph top 16). It was 24, which read as a graph
+        // floating loose from its own readout. Below: the transform status line
+        // is bottom-aligned at h-7 in an 8px face, so its em box starts at
+        // h-15 — the old bottom of h-34 put the zero line three pixels INSIDE
+        // that text.
+        constexpr float kGraphTop = 19.f;
         const float graphBottom = h - 17.f;
         Rect graph(Vec(8.f, kGraphTop), Vec(w - 16.f, graphBottom - kGraphTop));
-        nvgBeginPath(args.vg);
-        nvgMoveTo(args.vg, graph.pos.x, graph.pos.y + graph.size.y);
-        nvgLineTo(args.vg, graph.pos.x + graph.size.x, graph.pos.y + graph.size.y);
-        NVGcolor baseline = themePrimary;
-        baseline.a = 0.22f;
-        nvgStrokeColor(args.vg, baseline);
+
+        // Full-scale and zero rules, the same pair Evocation draws. Only the
+        // zero line existed here, which read as a graph missing its top edge.
+        // Both are placed with plotY so they sit exactly where a trace at 1.0
+        // and 0.0 lands rather than on the raw rect edges — a trace pinned at
+        // full scale should touch the top rule, not float 0.8px under it.
+        NVGcolor gridInk = themePrimary;
+        gridInk.a = 0.22f;
+        nvgStrokeColor(args.vg, gridInk);
         nvgStrokeWidth(args.vg, 0.6f);
-        nvgStroke(args.vg);
+        for (float level : {1.f, 0.f}) {
+            const float y = plotY(graph, level);
+            nvgBeginPath(args.vg);
+            nvgMoveTo(args.vg, graph.pos.x, y);
+            nvgLineTo(args.vg, graph.pos.x + graph.size.x, y);
+            nvgStroke(args.vg);
+        }
 
         // The two source traces sit back; the one your knobs are actually
         // editing comes forward. They used to be a flat 0.38/0.42 whichever was

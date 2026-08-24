@@ -58,8 +58,8 @@ Both inputs are smoothed separately for every lane and polyphonic voice. When cl
 
 ### Trigger and Gate Behavior
 
-- **Manual TRIGGER:** Fires every lane. With polyphonic Trigger or Gate cables patched, it fires the wider connected channel count; with neither, it fires one voice.
-- **TRIGGER IN:** Each rising edge restarts the corresponding voice at the beginning of the full gesture, or at the appropriate edge of its loop window. A short output glide softens the discontinuity.
+- **Manual TRIGGER:** Fires every lane. With polyphonic Trigger or Gate cables patched, it fires the wider connected channel count; with neither, it fires one voice. It follows the Gesture trigger behavior selected in the context menu.
+- **TRIGGER IN:** By default, each rising edge restarts the corresponding voice at the beginning of the full gesture, or at the appropriate edge of its loop window. **Gesture trigger behavior → Keep active loops running** instead protects loop lanes that are already traversing their contour. Idle loops, one-shots, and lanes already releasing still start normally. A short output glide softens restarted lanes.
 - **GATE IN:** A rising edge starts playback. A falling edge leaves the gesture path and glides the current voltage to 0 V, with a slightly longer release from higher levels.
 
 If both Trigger and Gate are connected in Gesture mode, Trigger takes priority and Gate is not read. In ADSR mode, both inputs retain their separate roles.
@@ -150,6 +150,7 @@ Recollect is inactive while Evocation is in ADSR mode. Its memories remain store
 The context menu contains:
 
 - **Gesture Mode / ADSR Mode:** The menu equivalents of the panel switch.
+- **Gesture Trigger Behavior:** Choose whether manual and external triggers restart active loop lanes or leave those loops running. Existing patches default to **Restart active loops**. Gate rising is unaffected.
 - **Clock Fit:** Set Free or a beat division independently for each Gesture lane.
 - **Output Voltage Ranges:** Choose 0–10 V, 0–5 V, or −5 to +5 V independently for each lane.
 - **Normalize Gesture Peak:** Scales the active gesture against its peak reference without rewriting the stored gesture. With Recollect attached, that reference follows the selected endpoint or the interpolated A/B peak values.
@@ -178,7 +179,7 @@ Every Gesture lane owns a playhead, speed smoother, phase smoother, Gate, and EO
 
 ## Operating Considerations
 
-- **Gesture Trigger restarts:** Trigger edges return to the gesture or loop boundary. The 12 ms retrigger glide reduces clicks; it does not search the contour for a matching voltage.
+- **Gesture trigger policy:** Manual and external Trigger edges restart every lane by default. **Keep active loops running** protects only loops already traversing their contour; one-shots, idle loops, releasing lanes, and Gate starts still return to their appropriate boundary. The 12 ms retrigger glide reduces clicks on restarted lanes.
 - **Gate has Gesture priority rules:** With both Trigger and Gate patched in Gesture mode, only Trigger is processed.
 - **Clock fit replaces speed:** A fitted lane ignores its Speed knob and Speed CV until returned to Free.
 - **Phase wraps:** Phase offsets do not delay the trigger; they change which point is sampled from the already-running contour.
