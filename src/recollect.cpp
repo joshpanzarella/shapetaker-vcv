@@ -738,7 +738,11 @@ struct Recollect : Module {
     void processOutputs(float sampleTime) {
         constexpr float smoothingTau = 0.00035f;
         float alpha = clamp(sampleTime / (smoothingTau + sampleTime), 0.f, 1.f);
-        int channels = parentConnected ? playbackChannels : 1;
+        // Bounds every outputSmoothed[] index below. playbackChannels is
+        // already clamped where the expander message lands, but this is the
+        // loop that actually walks the array, so it carries its own bound.
+        int channels = clamp(parentConnected ? playbackChannels : 1,
+            1, shapetaker::EVOCATION_EXPANDER_MAX_CHANNELS);
         for (int memoryIndex = 0; memoryIndex < 2; ++memoryIndex) {
             Output& output = outputs[A_OUTPUT + memoryIndex];
             output.setChannels(channels);
@@ -902,17 +906,16 @@ struct Recollect : Module {
 // allowing the shared SVG asset to follow this module's panel-authored size.
 struct RecollectScaledSvgWidget : widget::SvgWidget {
     void draw(const DrawArgs& args) override {
-        if (!svg)
-            return;
-
-        Vec svgSize = svg->getSize();
-        if (svgSize.x <= 0.f || svgSize.y <= 0.f)
-            return;
-
-        nvgSave(args.vg);
-        nvgScale(args.vg, box.size.x / svgSize.x, box.size.y / svgSize.y);
-        widget::SvgWidget::draw(args);
-        nvgRestore(args.vg);
+        // Guards the divide, nothing else — the artwork is loaded at
+        // construction and does not depend on a module being present, so the
+        // module browser and the library preview both render this normally.
+        const Vec svgSize = svg ? svg->getSize() : Vec(0.f, 0.f);
+        if (svgSize.x > 0.f && svgSize.y > 0.f) {
+            nvgSave(args.vg);
+            nvgScale(args.vg, box.size.x / svgSize.x, box.size.y / svgSize.y);
+            widget::SvgWidget::draw(args);
+            nvgRestore(args.vg);
+        }
     }
 };
 
@@ -1143,6 +1146,11 @@ struct RecollectDisplay : FramebufferWidget {
             return;
         }
 
+        // Indexed into two-element arrays below. Clamped once here rather than
+        // at each use: selectedMemory is patch state, so a hand-edited patch
+        // is enough to walk memories[]/memoryLocked[] off the ends.
+        const int selected = clamp(module->selectedMemory, 0, 1);
+
         if (lockNoticeRemaining > 0.f) {
             // Follows the memory the notice is ABOUT, which is not always the
             // selected one.
@@ -1161,17 +1169,17 @@ struct RecollectDisplay : FramebufferWidget {
         const Recollect::DisplaySnapshot& a = displayedCurves[0];
         const Recollect::DisplaySnapshot& b = displayedCurves[1];
         if (!a.valid && !b.valid) {
-            const MemoryInk ink = memoryInk(module->selectedMemory, themePrimary, themeAccent);
+            const MemoryInk ink = memoryInk(selected, themePrimary, themeAccent);
             nvgFontSize(args.vg, 14.f);
             nvgFillColor(args.vg, ink.accent);
             nvgText(args.vg, w * 0.5f, h * 0.46f,
-                module->memoryLocked[module->selectedMemory]
-                    ? (module->selectedMemory == 0 ? "A LOCKED" : "B LOCKED")
-                    : (module->selectedMemory == 0 ? "RECORD A" : "RECORD B"), nullptr);
+                module->memoryLocked[selected]
+                    ? (selected == 0 ? "A LOCKED" : "B LOCKED")
+                    : (selected == 0 ? "RECORD A" : "RECORD B"), nullptr);
             nvgFontSize(args.vg, 9.f);
             nvgFillColor(args.vg, ink.primary);
             nvgText(args.vg, w * 0.5f, h * 0.66f,
-                module->memoryLocked[module->selectedMemory]
+                module->memoryLocked[selected]
                     ? "UNLOCK IN MENU" : "ON EVOCATION", nullptr);
             nvgRestore(args.vg);
             return;
@@ -1180,7 +1188,7 @@ struct RecollectDisplay : FramebufferWidget {
         // Everything from here that names the selected memory — the REC label,
         // its padlock, and the transform status line at the bottom — is printed
         // in that memory's ink.
-        const MemoryInk selInk = memoryInk(module->selectedMemory, themePrimary, themeAccent);
+        const MemoryInk selInk = memoryInk(selected, themePrimary, themeAccent);
         const MemoryInk inkA = memoryInk(0, themePrimary, themeAccent);
         const MemoryInk inkB = memoryInk(1, themePrimary, themeAccent);
 
@@ -1190,14 +1198,14 @@ struct RecollectDisplay : FramebufferWidget {
         // was naming the take already made rather than the one about to be. The
         // two are shown in their own inks, so which is which needs no legend.
         const int armed = clamp(module->armedMemory, 0, 1);
-        const bool armedElsewhere = armed != module->selectedMemory;
+        const bool armedElsewhere = armed != selected;
 
         constexpr float kHeadFont = 9.f;
         constexpr float kHeadChar = kHeadFont * 0.6f;   // ShareTechMono advance
         nvgFontSize(args.vg, kHeadFont);
         nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
         nvgFillColor(args.vg, selInk.primary);
-        nvgText(args.vg, 8.f, 8.f, module->selectedMemory == 0 ? "A" : "B", nullptr);
+        nvgText(args.vg, 8.f, 8.f, selected == 0 ? "A" : "B", nullptr);
 
         float headEnd = 8.f + kHeadChar;
         if (armedElsewhere) {
@@ -1210,7 +1218,7 @@ struct RecollectDisplay : FramebufferWidget {
             headEnd = nextX + kHeadChar * 2.f;
         }
 
-        if (module->memoryLocked[module->selectedMemory]) {
+        if (module->memoryLocked[selected]) {
             // Follows the label rather than sitting at a fixed x, which only
             // happened to suit the old five-character "REC A".
             float lockX = headEnd + 4.f;
@@ -1313,7 +1321,7 @@ struct RecollectDisplay : FramebufferWidget {
         // SIMPLIFY were about to change.
         constexpr float kGhostSelected = 0.60f;
         constexpr float kGhostIdle     = 0.24f;
-        const bool bSelected = module->selectedMemory == 1;
+        const bool bSelected = selected == 1;
 
         NVGcolor aColor = inkA.primary;
         aColor.a = bSelected ? kGhostIdle : kGhostSelected;
@@ -1328,11 +1336,10 @@ struct RecollectDisplay : FramebufferWidget {
         const NVGcolor morphInk = mixInk(inkA.accent, inkB.accent, module->effectiveMorph);
 
         if (transformPreviewRemaining > 0.f) {
-            const Recollect::DisplaySnapshot& selected =
-                module->selectedMemory == 0 ? a : b;
+            const Recollect::DisplaySnapshot& previewCurve = selected == 0 ? a : b;
             NVGcolor rawColor = selInk.accent;
             rawColor.a = 0.26f * clamp(transformPreviewRemaining / 0.2f, 0.f, 1.f);
-            drawWaveform(args, selected, graph, rawColor, 0.65f, true);
+            drawWaveform(args, previewCurve, graph, rawColor, 0.65f, true);
             nvgFontSize(args.vg, 7.f);
             nvgTextAlign(args.vg, NVG_ALIGN_LEFT | NVG_ALIGN_TOP);
             nvgFillColor(args.vg, rawColor);
@@ -1404,7 +1411,7 @@ struct RecollectDisplay : FramebufferWidget {
             nvgFill(args.vg);
         }
 
-        const auto& transform = module->memories[module->selectedMemory].transform;
+        const auto& transform = module->memories[selected].transform;
         std::string status = string::f("%s%s%s  SM%02.0f SP%02.0f",
             transform.reverse ? "R " : "",
             transform.palindrome ? "P " : "",

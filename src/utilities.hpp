@@ -30,7 +30,6 @@
 namespace shapetaker {
     // Legacy aliases for existing shapetaker:: usage
     using BiquadFilter = dsp::BiquadFilter;
-    using MorphingFilter = dsp::MorphingFilter;
     using OscillatorHelper = dsp::OscillatorHelper;
     using EnvelopeGenerator = dsp::EnvelopeGenerator;
     using TriggerHelper = dsp::TriggerHelper;
@@ -63,7 +62,6 @@ namespace shapetaker {
     using SmallJewelLED = ui::SmallJewelLED;
     using VUMeterWidget = ui::VUMeterWidget;
     using VintageVUMeterWidget = ui::VintageVUMeterWidget;
-    using VisualizerWidget = ui::VisualizerWidget;
     using ButtonHelper = ui::ButtonHelper;
     using CVHelper = ui::CVHelper;
 }

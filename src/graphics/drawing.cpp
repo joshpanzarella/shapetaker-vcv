@@ -590,11 +590,16 @@ void drawVintageText(const widget::Widget::DrawArgs& args, Vec pos,
 
 void drawScanlines(const widget::Widget::DrawArgs& args, float x, float y, 
                   float w, float h, float lineSpacing, float alpha) {
+    if (lineSpacing <= 0.0f) return;
     nvgSave(args.vg);
     nvgStrokeColor(args.vg, nvgRGBAf(0, 0, 0, alpha));
     nvgStrokeWidth(args.vg, 1.0f);
-    
-    for (float yPos = y; yPos < y + h; yPos += lineSpacing) {
+
+    // Counted rather than accumulated: stepping a float by lineSpacing drifts,
+    // and a zero or negative spacing never terminates.
+    const int lineCount = (int) std::ceil(h / lineSpacing);
+    for (int i = 0; i < lineCount; ++i) {
+        const float yPos = y + (float) i * lineSpacing;
         nvgBeginPath(args.vg);
         nvgMoveTo(args.vg, x, yPos);
         nvgLineTo(args.vg, x + w, yPos);
@@ -627,7 +632,10 @@ void drawShadowMask(const widget::Widget::DrawArgs& args, float x, float y,
     nvgScissor(args.vg, x, y, w, h);
     nvgGlobalCompositeOperation(args.vg, NVG_LIGHTER);
     float bandW = triadWidth / 3.0f;
-    for (float cx = x; cx < x + w; cx += triadWidth) {
+    // Counted rather than accumulated, same reason as drawScanlines().
+    const int triadCount = (int) std::ceil(w / triadWidth);
+    for (int i = 0; i < triadCount; ++i) {
+        const float cx = x + (float) i * triadWidth;
         // Red
         nvgBeginPath(args.vg);
         nvgRect(args.vg, cx, y, bandW, h);

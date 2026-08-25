@@ -222,7 +222,7 @@ struct Involution : Module {
         configBypass(AUDIO_A_INPUT, AUDIO_A_OUTPUT);
         configBypass(AUDIO_B_INPUT, AUDIO_B_OUTPUT);
 
-        onSampleRateChange();
+        refreshSampleRate();
 
         // Fixed per-voice cutoff spread — voice 0 is at exact user position,
         // voices 1+ get random ±1.5 semitone offsets so resonant peaks diverge
@@ -320,6 +320,12 @@ struct Involution : Module {
     }
 
     void onSampleRateChange() override {
+        refreshSampleRate();
+    }
+
+    // Non-virtual, because the constructor calls it: a virtual call from a
+    // constructor bypasses dispatch anyway, and static analysis flags it.
+    void refreshSampleRate() {
         float sr = DEFAULT_SAMPLE_RATE;
         if (APP && APP->engine) {
             sr = APP->engine->getSampleRate();

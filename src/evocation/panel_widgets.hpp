@@ -201,17 +201,16 @@ static const OledThemePalette OLED_THEMES[] = {
 // the panel dimensions change.
 struct EvocationScaledSvgWidget : widget::SvgWidget {
     void draw(const DrawArgs& args) override {
-        if (!svg)
-            return;
-
-        Vec svgSize = svg->getSize();
-        if (svgSize.x <= 0.f || svgSize.y <= 0.f)
-            return;
-
-        nvgSave(args.vg);
-        nvgScale(args.vg, box.size.x / svgSize.x, box.size.y / svgSize.y);
-        widget::SvgWidget::draw(args);
-        nvgRestore(args.vg);
+        // Guards the divide, nothing else — the artwork is loaded at
+        // construction and does not depend on a module being present, so the
+        // module browser and the library preview both render this normally.
+        const Vec svgSize = svg ? svg->getSize() : Vec(0.f, 0.f);
+        if (svgSize.x > 0.f && svgSize.y > 0.f) {
+            nvgSave(args.vg);
+            nvgScale(args.vg, box.size.x / svgSize.x, box.size.y / svgSize.y);
+            widget::SvgWidget::draw(args);
+            nvgRestore(args.vg);
+        }
     }
 };
 
